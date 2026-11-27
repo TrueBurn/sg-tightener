@@ -41,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -252,7 +253,9 @@ class ConsoleError(Exception):
         self.status = status
 
 
-_OUT_FIXES: dict = {}  # account -> (when, outbound fixes)
+_OUT_FIXES: dict = {}  # account -> ((read stamp, names), outbound fixes), oldest first
+_OUT_FIXES_LOCK = threading.Lock()
+_OUT_FIXES_BUSY: dict = {}  # account -> the lock held while its fixes are worked out
 
 
 class Console:
@@ -270,6 +273,8 @@ class Console:
         self._ip_idx = None  # (signature, index) of the estate's address book
         self._report_gates: dict = {}
         self._warming: threading.Thread | None = None
+        self._review_pages: dict = {}  # (account, read stamp, names, token) -> its review page, newest last
+        self._review_building: dict = {}  # same key -> the build in progress
         self._plans: dict = {}  # the last remediation plans built, newest last
         self._plan_pending: dict = {}  # plan key -> the build in progress, so a second request waits for the same one
         self._plan_pool = None  # processes that build plans: the console stays responsive while a big one builds
@@ -459,18 +464,31 @@ class Console:
 
     def outbound_fixes(self, account: str) -> dict:
         """Every too-wide outbound rule of one account, with its group, the assets using it, why it is too wide
-        and what it should be (sg_review.egress_fixes). Kept two minutes: the doc is large to load."""
+        and what it should be (sg_review.egress_fixes). A large account takes a minute, so it is kept until the
+        account is read again, and a second request while it is worked out waits for the same answer."""
         import sg_review
+        import sg_store
 
-        got = _OUT_FIXES.get(account)
-        if got and time.time() - got[0] < 120:
-            return got[1]
-        doc = sg_review.load(account)
-        if not doc:
-            raise ConsoleError(404, f"account {account} has not been read yet")
-        out = sg_review.egress_fixes(doc, sg_review.load_names())
-        _OUT_FIXES[account] = (time.time(), out)
-        return out
+        names = sg_review.load_names()
+        key = (sg_store.review_stamp(account), len(names or []))
+        with _OUT_FIXES_LOCK:
+            got = _OUT_FIXES.get(account)
+            if got and got[0] == key:
+                return got[1]
+            lock = _OUT_FIXES_BUSY.setdefault(account, threading.Lock())
+        with lock:
+            got = _OUT_FIXES.get(account)
+            if got and got[0] == key:
+                return got[1]
+            doc = sg_review.load(account, rows=False)  # the outbound records and the snapshot: no flow-log rows needed
+            if not doc:
+                raise ConsoleError(404, f"account {account} has not been read yet")
+            out = sg_review.egress_fixes(doc, names)
+            with _OUT_FIXES_LOCK:
+                _OUT_FIXES[account] = (key, out)
+                while len(_OUT_FIXES) > 40:
+                    _OUT_FIXES.pop(next(iter(_OUT_FIXES)))
+            return out
 
     def reset_detail(self, account: str, src: str, range_key: str = "1m") -> dict:
         """One source's resets, connections and the group changes around them, hour by hour (sg_review.reset_detail)."""
@@ -588,15 +606,60 @@ class Console:
     def review(self, account: str, token: str) -> str:
         """The sg_review page for an account, from what sg_review read, able to propose its Tighten plan here."""
         import sg_review
+        import sg_store
 
         if account not in sg_review.cached_accounts():
             raise ConsoleError(404, f"sg_review has not read {account}: run `sg_review.py read` (or `org`) first")
-        doc = sg_review.load(account)
-        if not doc or not doc.get("chunks"):
-            raise ConsoleError(404, f"nothing read for {account}")
-        data = sg_review.page_data(doc, names=sg_review.load_names())
-        data["console"] = {"token": token}
-        return sg_review.render_page(data)
+        # A large account takes most of a minute to build (every timeline, from every flow-log row). It is built in
+        # the background and kept until the account is read again; meanwhile the page says so and checks back.
+        names = sg_review.load_names()
+        key = (account, sg_store.review_stamp(account), len(names or []), token)
+        with self._lock:
+            pages, building = self._review_pages, self._review_building
+            if key in pages:
+                pages[key] = pages.pop(key)  # most recently used last
+                return pages[key]
+            job = building.get(key)
+            if job is None or (job.get("error") and time.time() - job["done"] > 10):
+                job = building[key] = {"start": time.time(), "error": "", "done": 0.0, "ready": threading.Event()}
+
+                def run() -> None:
+                    try:
+                        doc = sg_review.load(account)
+                        if not doc or not doc.get("chunks"):
+                            raise ConsoleError(404, f"nothing read for {account}")
+                        data = sg_review.page_data(doc, names=names)
+                        data["console"] = {"token": token}
+                        html = sg_review.render_page(data)
+                        with self._lock:
+                            for k in [k for k in pages if k[0] == account]:
+                                pages.pop(k)  # an older read of it
+                            pages[key] = html
+                            while len(pages) > 6:
+                                pages.pop(next(iter(pages)))
+                            building.pop(key, None)
+                    except Exception as exc:  # shown on the waiting page
+                        LOG.exception("review page for %s", account)
+                        with self._lock:
+                            job.update(error=str(exc)[:300], done=time.time())
+                    finally:
+                        job["ready"].set()
+
+                threading.Thread(target=run, name=f"review-{account}", daemon=True).start()
+        if job["ready"].wait(4):  # a small account is ready at once: no waiting page
+            with self._lock:
+                if key in pages:
+                    return pages[key]
+        took, err = int(time.time() - job["start"]), job["error"]
+        name = html_escape(account)
+        if err:
+            return (f'<!doctype html><meta charset="utf-8"><title>Review {name}</title><body style="font:15px system-ui;margin:40px">'
+                    f"<h2>Could not build the review for {name}</h2><p>{html_escape(err)}</p><p><a href=\"\">Try again</a></p>")
+        return (f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>Building review {name}…</title>'
+                f'<body style="font:15px system-ui;margin:40px;color:#333"><h2>Building the review for {name}…</h2>'
+                f"<p>{took} s so far. A large account takes up to a minute the first time: every timeline is built from "
+                "every flow-log row. It is kept afterwards, so opening it again is instant until the account is read again.</p>"
+                "<p style=\"color:#777\">This page checks back every 2 seconds and opens the review when it is ready.</p>")
 
     # ------------------------------------------------------------------ the database
     def database(self) -> dict:

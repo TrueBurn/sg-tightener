@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Review pages never load blank**: a large account's review (up to a minute or more the first time) is built in the background with a "Building the review…" page that opens it when ready; it is kept, so opening it again is instant until the account is read again. Building is about a quarter faster.
+- **Outbound View fixes** loads in under a second (it was up to a minute on large accounts) and is kept until the account is read again.
+- **Risk overview bubble charts** scale to the values shown, not from 1 and $10, with 2 and 5 lines between powers of ten.
+
 ## 5.60.0 - 2026-11-27
 
 - **Remediate opens on its own page and goes straight to what to fix**: a "Start here" list names the groups to remediate first (critical, then open to the internet, then the biggest cut), says why for each, and has View details and Propose this group. A guide below explains the page step by step. Back returns to where it was opened.

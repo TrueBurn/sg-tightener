@@ -1769,9 +1769,18 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
     eni_ips = {eid: {*e["ips"], *(e.get("ipv6") or [])} for eid, e in enis.items()}  # built once, not per row
     covers: dict[tuple, bool] = {}  # (interface, protocol, port) -> whether a rule lets it in; ports fold, so few
 
+    to_it: dict[tuple, bool] = {}  # (interface, destination) -> whether the row is traffic to it; rows repeat a lot
+
     def relevant(eni_id, src, dst) -> bool:
         if src in own_ips and (eni_id not in enis or src in eni_ips[eni_id]):
             return False  # the interface's own outbound record
+        k = (eni_id, dst)
+        r = to_it.get(k)
+        if r is None:
+            r = to_it[k] = _to_eni(eni_id, dst)
+        return r
+
+    def _to_eni(eni_id, dst) -> bool:
         e = enis.get(eni_id)
         if e is None:
             return True  # a deleted interface: kept, as unattributed

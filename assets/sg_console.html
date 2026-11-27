@@ -4239,9 +4239,13 @@ section.nodata .card:not(.empty-state) { display: none; }
     $(F.id + "Note").innerHTML = M.owners_pending ? loading("Looking up owner tags…") : esc(M.facts_note || "");
     const W = 900, H = 380, L = 64, R = 20, T = 16, B = 46;
     const lx = (v) => Math.log10(Math.max(v, 1));
-    const xs = items.map((i) => lx(i.x)), ys = items.map((i) => lx(i.y));
-    const x0 = Math.floor(Math.min(1, ...xs)), x1 = Math.ceil(Math.max(x0 + 1, ...xs) + 0.05);
-    const y0 = 0, y1 = Math.max(3, Math.ceil(Math.max(...ys) + 0.05));
+    const xs = items.length ? items.map((i) => lx(i.x)) : [0, 3], ys = items.length ? items.map((i) => lx(i.y)) : [0, 3];
+    // scales hug the values in use (a little room for the bubbles), and always show the "a critical" line at 100
+    const pad = 0.15, span = (lo, hi) => hi - lo < 1 ? [(lo + hi) / 2 - 0.5, (lo + hi) / 2 + 0.5] : [lo, hi];
+    const [x0, x1] = span(Math.min(...xs) - pad, Math.max(...xs) + pad);
+    const [y0, y1] = span(Math.min(2, ...ys) - pad, Math.max(2, ...ys) + pad);
+    // round-number ticks inside the range: every power of ten, with 2 and 5 between when few decades are shown
+    const ticks = (a, b) => { const out = []; for (let e = Math.floor(a); e <= Math.ceil(b); e++) for (const m of b - a < 2.5 ? [1, 2, 5] : [1]) { const v = Math.log10(m) + e; if (v >= a && v <= b) out.push(m * 10 ** e); } return out; };
     const px = (v) => L + (lx(v) - x0) / (x1 - x0) * (W - L - R), py = (v) => H - B - (lx(v) - y0) / (y1 - y0) * (H - T - B);
     const sorted = [...items].sort((p, q) => p.x - q.x), mid = sorted.length ? sorted[Math.floor(sorted.length / 2)].x : 1;
     const smax = Math.max(1, ...items.map((i) => i.size)), rmax = items.length > 40 ? 12 : items.length > 15 ? 16 : 24, rad = (n) => 4 + rmax * Math.sqrt(n / smax);
@@ -4251,9 +4255,9 @@ section.nodata .card:not(.empty-state) { display: none; }
     const labelled = new Set(top.slice(0, 8).map((i) => i.key));
     const fmtX = (v) => spendKnown ? money(v) : big(v);
     let g = `<rect x="${px(mid)}" y="${T}" width="${W - R - px(mid)}" height="${py(100) - T}" fill="var(--bad)" opacity=".07"/><text x="${W - R - 6}" y="${T + 14}" text-anchor="end" class="fl">Start here</text>`;
-    for (let e = x0; e <= x1; e++) g += `<line x1="${px(10 ** e)}" x2="${px(10 ** e)}" y1="${T}" y2="${H - B}" class="fg"/><text x="${px(10 ** e)}" y="${H - B + 18}" text-anchor="middle" class="fl">${fmtX(10 ** e)}</text>`;
-    for (let e = y0; e <= y1; e++) g += `<line x1="${L}" x2="${W - R}" y1="${py(10 ** e)}" y2="${py(10 ** e)}" class="fg"/><text x="${L - 8}" y="${py(10 ** e) + 4}" text-anchor="end" class="fl">${(10 ** e).toLocaleString()}</text>`;
-    g += `<line x1="${L}" x2="${W - R}" y1="${py(100)}" y2="${py(100)}" class="fd"/><text x="${L + 6}" y="${py(100) - 5}" class="fl">A critical ↑</text>`;
+    for (const v of ticks(x0, x1)) g += `<line x1="${px(v)}" x2="${px(v)}" y1="${T}" y2="${H - B}" class="fg"/><text x="${px(v)}" y="${H - B + 18}" text-anchor="middle" class="fl">${fmtX(v)}</text>`;
+    for (const v of ticks(y0, y1)) g += `<line x1="${L}" x2="${W - R}" y1="${py(v)}" y2="${py(v)}" class="fg"/><text x="${L - 8}" y="${py(v) + 4}" text-anchor="end" class="fl">${v.toLocaleString()}</text>`;
+    g += `<line x1="${L}" x2="${W - R}" y1="${py(100)}" y2="${py(100)}" class="fd"/><text x="${px(mid) - 6}" y="${py(100) - 5}" text-anchor="end" class="fl" style="paint-order:stroke;stroke:var(--surface);stroke-width:3px">A critical ↑</text>`;
     g += `<line x1="${px(mid)}" x2="${px(mid)}" y1="${T}" y2="${H - B}" class="fd"/><text x="${px(mid)}" y="${H - B - 6}" text-anchor="middle" class="fl">Middle ${F.by === "owner" ? "owner" : "account"}</text>`;
     g += `<text x="${(L + W - R) / 2}" y="${H - 6}" text-anchor="middle" class="fl">Importance: ${what}</text><text transform="translate(14 ${(T + H - B) / 2}) rotate(-90)" text-anchor="middle" class="fl">${LENSES[F.lens].name} risk points</text>`;
     const order = [...items].sort((p, q) => q.size - p.size);
