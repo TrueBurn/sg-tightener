@@ -517,7 +517,6 @@ def test_stop_while_pricing_many_accounts_stops_at_once_and_offers_nothing(tmp_p
         gate, started = threading.Event(), threading.Event()
 
         def plan(sess, doc, regions, days, now, say=None):
-            started.set()
             gate.wait(5)  # slow AWS
             for r in regions:
                 doc["regions"][r] = {"query_sets": [["lg"]]}
@@ -531,7 +530,9 @@ def test_stop_while_pricing_many_accounts_stops_at_once_and_offers_nothing(tmp_p
         prepare, rec = c._prepare, c._rec_batch
         # what each account is the moment its pricing ends, and when the whole pricing is over: after Stop every
         # job is "cancelled" at once, so polling the jobs for "starting" waited for nothing and a sleep stood in
-        monkeypatch.setattr(c, "_prepare", lambda job: (prepare(job), left_as.append(job["status"])))
+        # "started" is this console's own worker: plan_read is patched for every console, and a read an earlier
+        # test left running set it before any of these accounts was being priced, so Stop caught none of them
+        monkeypatch.setattr(c, "_prepare", lambda job: (started.set(), prepare(job), left_as.append(job["status"])))
         monkeypatch.setattr(c, "_rec_batch", lambda *a: (rec(*a), priced.set()))
         c.read_all({"regions": "eu-west-1", "days": 1, "min_spend": 0})
         assert started.wait(5)
