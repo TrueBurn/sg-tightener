@@ -527,17 +527,20 @@ def test_stop_while_pricing_many_accounts_stops_at_once_and_offers_nothing(tmp_p
         monkeypatch.setattr(sg_review, "estimate", lambda doc, a, r, now=None: {"rate": 1e6})
         monkeypatch.setattr(sg_console, "BATCH_WORKERS", 2)
         c = sg_console.Console(str(tmp_path / "sg.db"), targets=FakeTargets(), sso=Chosen(accts))
+        priced, left_as = threading.Event(), []
+        prepare, rec = c._prepare, c._rec_batch
+        # what each account is the moment its pricing ends, and when the whole pricing is over: after Stop every
+        # job is "cancelled" at once, so polling the jobs for "starting" waited for nothing and a sleep stood in
+        monkeypatch.setattr(c, "_prepare", lambda job: (prepare(job), left_as.append(job["status"])))
+        monkeypatch.setattr(c, "_rec_batch", lambda *a: (rec(*a), priced.set()))
         c.read_all({"regions": "eu-west-1", "days": 1, "min_spend": 0})
         assert started.wait(5)
         b = c.read_all_stop({})
         assert b["status"] == "stopped", "at once, not when the accounts being priced finish"
         assert b["count"].get("cancelled", 0) >= 4
         gate.set()
-        for _ in range(500):
-            if not any(j["status"] in ("starting", "running") for j in c.job_list()):
-                break
-            time.sleep(0.01)
-        time.sleep(0.05)
+        assert priced.wait(5), "the accounts being priced finish"
+        assert left_as and set(left_as) == {"cancelled"}, "priced after Stop: not offered, not even until the rest finish"
         b = c.batch_status()
         assert b["status"] == "stopped" and b["count"].get("confirm", 0) == 0 and b["count"]["cancelled"] == 6
     finally:
