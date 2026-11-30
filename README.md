@@ -26,6 +26,11 @@ Website: <https://cloudtorepo.com/tightener.html>
 
 ## See it first
 
+**The 90 second version**, captioned so it works with the sound off: why whole CIDR blocks are the
+problem, how flow logs become the evidence, and how a tightening is proposed, approved and watched.
+
+https://github.com/user-attachments/assets/72e36630-407f-490b-ba7a-cda959f01570
+
 `python sg_review.py demo` writes this page for a made-up account, with no AWS access. Every graph
 is a timeline: what was refused, how many addresses each rule allows that never connected, and who
 is active.
