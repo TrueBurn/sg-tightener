@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **IPs of Interest: Scanning Assets** shows the destination accounts (the source's own account marked *own*), a **self to self** or **cross-account** pill on internal sources, and two port columns: **Ports tried** (every port on every address) and **Distinct ports tried**.
 - **Review pages never load blank**: a large account's review (up to a minute or more the first time) is built in the background with a "Building the review…" page that opens it when ready; it is kept, so opening it again is instant until the account is read again. Building is about a quarter faster.
 - **Outbound View fixes** loads in under a second (it was up to a minute on large accounts) and is kept until the account is read again.
 - **Risk overview bubble charts** scale to the values shown, not from 1 and $10, with 2 and 5 lines between powers of ten.

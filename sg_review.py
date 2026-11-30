@@ -2028,6 +2028,9 @@ def build(doc: dict, range_key: str = "1m", onprem: str = "", internal: str = ""
                             "desc": e.get("desc", ""), "public": e.get("public", ""), "pc": port_class(proto, port),
                             "by": _refused_by(src, e, groups, snaps, proto, port)})  # fmt: skip
         row.update(targets=targets, ports=_n_ports(r), dsts=_n_dsts(r))
+        # port-and-address pairs tried: each port on each of our addresses is one try (at least the distinct ports
+        # or addresses where the read only counted them)
+        row["probes"] = max(len({k[1:] for k in r["targets"]}), row["ports"], row["dsts"])
         row["sweep"] = _sweeps(r, enis)
         row["verdict"] = verdicts[src]
         refused.append(row)
@@ -4763,7 +4766,9 @@ def refused_rows(account: str, name: str, rep: dict, limit: int = ORG_REFUSED) -
         out.append({"account": account, "account_name": name, "src": r["src"], "name": r.get("name", ""),
                     "cat": r.get("cat", ""), "type": r.get("group", ""), "flows": r.get("flows", 0),
                     "first": r.get("first"), "last": r.get("last"), "ports": r.get("ports", 0),
-                    "dsts": r.get("dsts", 0), "sev": v.get("sev", "info"), "verdict": v.get("label", ""),
+                    "dsts": r.get("dsts", 0), "probes": r.get("probes") or max(r.get("ports", 0), r.get("dsts", 0)),
+                    # the account the source address belongs to (one of ours), so self-to-self and cross-account show
+                    "src_account": r.get("account", ""), "src_accounts": r.get("accounts", []), "sev": v.get("sev", "info"), "verdict": v.get("label", ""),
                     "reason": v.get("reason", ""), "region": t.get("region", ""), "eni": t.get("eni", ""),
                     "kind": t.get("kind", ""), "dst": t.get("dst", ""), "proto": t.get("proto", ""),
                     "port": t.get("port"), "port_class": pc.get("name", ""), "risky": bool(pc.get("risky")),
