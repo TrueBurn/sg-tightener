@@ -1009,3 +1009,203 @@ def test_an_approved_scanner_accounts_internal_scans_are_info_not_critical():
     shared = {**row, "src_account": "", "src_accounts": ["111122223333", "999988887777"]}
     assert sg_console._approve_scan(shared, {"111122223333": {}})["sev"] == "critical", "every account of a shared range"
     assert sg_console._approve_scan({**row, "internal": False}, {"111122223333": {}})["sev"] == "critical"
+
+
+# ------------------------------------------------------------------- the console against the database
+ACCOUNT, REGION = "111122223333", "eu-west-1"
+ALICE = "arn:aws:sts::111122223333:assumed-role/Admin/alice"
+WEB = "sg-0web000000000001"
+
+
+class _NoAws:
+    actor, account = ALICE, ACCOUNT
+
+    def session(self, account):
+        raise AssertionError("these tests do not reach AWS")
+
+
+def _console(tmp_path, *perms, out=()):
+    import sg_assets
+    import sg_console
+    import sg_db
+    import sg_ipintel as ipintel
+
+    ipintel.set_data_dir(tmp_path / "data")
+    db = tmp_path / "sg.db"
+    st = sg_db.Store(db)
+    with st:
+        st.import_region(ACCOUNT, REGION, {WEB: {"name": "web", "vpc": "vpc-1", "description": "web tier",
+                                                 "rules": {**sg_db.rules_from_permissions(list(perms), sg_db.IN),
+                                                           **sg_db.rules_from_permissions(list(out), sg_db.OUT)}}}, ALICE)  # fmt: skip
+        sg_assets.observe_assets(st, ACCOUNT, REGION, [
+            {"eni": "eni-web1", "instance": "i-web1", "asg": "", "kind": "interface", "vpc_id": "vpc-1",
+             "ips": ["10.1.0.10"], "groups": [WEB], "description": ""}], ALICE)  # fmt: skip
+        st.set_approvals(False, ALICE, "one person in these tests")
+    st.close()
+    return sg_console.Console(str(db), targets=_NoAws())
+
+
+def _verdict(perm, **kw):
+    import sg_remediate
+
+    return sg_remediate.plan_rule({**sg_review._rule(perm), "region": REGION, "group": WEB, "source": "10.0.0.0/8",
+                                   "status": "tighten", "suggest": ["10.1.0.0/24"], "here": 2, "days": 30, "flows": 12,
+                                   "top": [{"src": "10.1.0.7"}, {"src": "10.30.0.9"}], **kw})  # fmt: skip
+
+
+@pytest.fixture
+def _data_dir():
+    import sg_ipintel as ipintel
+
+    old = ipintel.DATA_DIR
+    yield
+    ipintel.set_data_dir(old)
+
+
+@pytest.mark.parametrize("perm", [
+    {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+    {"IpProtocol": "-1", "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+    {"IpProtocol": "icmp", "FromPort": 8, "ToPort": -1, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+    {"IpProtocol": "icmp", "FromPort": -1, "ToPort": -1, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+])  # fmt: skip
+def test_the_apply_preview_finds_evidence_under_the_reviews_own_rule_spelling(tmp_path, monkeypatch, _data_dir, perm):
+    con = _console(tmp_path, perm)
+    v = _verdict(perm)
+    monkeypatch.setattr(con, "verdicts", lambda a, r="": {"read": True, "days": 30, "rules": [v]})
+    res = con.tighten({"account": ACCOUNT, "region": REGION, "keys": [v["key"]]})
+    assert res["status"] == "approved"
+    p = con.apply_preview({"account": ACCOUNT, "region": REGION})
+    rm = next(c for c in p["changes"] if c["op"] == "remove")
+    assert rm["evidence"]["lost"] == ["10.30.0.9"] and p["summary"]["at_risk"] == 1
+    assert rm["flows"] == 12, "the apply order's flow-log hits are found too"
+
+
+def _tightened(con, v):
+    res = con.tighten({"account": ACCOUNT, "region": REGION, "keys": [v["key"]]})
+    st = con.store()
+    try:
+        return sorted((c["op"], c["rule"]["from"], c["rule"]["to"], c["rule"]["source"])
+                      for c in st._request(res["id"])["changes"])  # fmt: skip
+    finally:
+        st.close()
+
+
+def test_tightening_an_icmp_type_0_rule_keeps_it_type_0(tmp_path, monkeypatch, _data_dir):
+    perm = {"IpProtocol": "icmp", "FromPort": 0, "ToPort": -1, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]}
+    con = _console(tmp_path, perm)
+    v = _verdict(perm)  # the review keys it 1|0|65535, as it keys every ICMP type
+    monkeypatch.setattr(con, "verdicts", lambda a, r="": {"read": True, "days": 30, "rules": [v]})
+    assert _tightened(con, v) == [("add", 0, -1, "10.1.0.0/24"), ("remove", 0, -1, "10.0.0.0/8")]
+
+
+def _icmp(lo, cidr, proto="icmp", hi=-1):
+    rng = {"Ipv6Ranges": [{"CidrIpv6": cidr}]} if ":" in cidr else {"IpRanges": [{"CidrIp": cidr}]}
+    return {"IpProtocol": proto, "FromPort": lo, "ToPort": hi, **rng}
+
+
+@pytest.mark.parametrize("proto, num, a, a_fit, b, b_fit", [
+    ("icmp", "1", "10.0.0.0/8", "10.1.0.0/24", "172.16.0.0/12", "172.16.1.0/24"),
+    ("icmpv6", "58", "2001:db8:a::/48", "2001:db8:a:1::/64", "2001:db8:b::/48", "2001:db8:b:1::/64"),
+])  # fmt: skip
+def test_each_icmp_rule_is_decided_by_what_the_group_holds_from_its_own_source(tmp_path, monkeypatch, _data_dir, proto,
+                                                                              num, a, a_fit, b, b_fit):
+    type0, every = _icmp(0, a, proto), _icmp(-1, b, proto)  # one group, both kinds, two sources
+    con = _console(tmp_path, type0, every)
+    vs = [_verdict(type0, source=a, suggest=[a_fit]), _verdict(every, source=b, suggest=[b_fit])]
+    assert vs[0]["key"].split("|")[2:5] == vs[1]["key"].split("|")[2:5] == [num, "0", "65535"]  # the review cannot tell
+    monkeypatch.setattr(con, "verdicts", lambda a, r="": {"read": True, "days": 30, "rules": vs})
+    res = con.tighten({"account": ACCOUNT, "region": REGION})
+    st = con.store()
+    try:
+        got = sorted((c["op"], c["rule"]["from"], c["rule"]["source"]) for c in st._request(res["id"])["changes"])
+    finally:
+        st.close()
+    assert got == sorted([("add", -1, b_fit), ("add", 0, a_fit), ("remove", -1, b), ("remove", 0, a)])
+
+
+@pytest.mark.parametrize("held", [
+    [_icmp(0, "10.0.0.0/8"), _icmp(-1, "10.0.0.0/8")],  # both from the verdict's source
+    [_icmp(-1, "172.16.0.0/12")],  # neither: the group changed since the review saw it
+])  # fmt: skip
+def test_an_icmp_rule_its_source_does_not_decide_is_not_guessed(tmp_path, monkeypatch, _data_dir, held):
+    import sg_console
+
+    con = _console(tmp_path, *held)
+    v = _verdict(_icmp(0, "10.0.0.0/8"))
+    monkeypatch.setattr(con, "verdicts", lambda a, r="": {"read": True, "days": 30, "rules": [v]})
+    with pytest.raises(sg_console.ConsoleError, match=f"{WEB}: cannot tell whether icmp 0-65535 from 10.0.0.0/8"):
+        con.tighten({"account": ACCOUNT, "region": REGION, "keys": [v["key"]]})
+    st = con.store()
+    try:
+        assert st.requests() == []
+    finally:
+        st.close()
+
+
+def test_an_icmp_rule_to_remove_is_decided_by_its_own_source(tmp_path, _data_dir):
+    con = _console(tmp_path, _icmp(0, "10.0.0.0/8"), _icmp(-1, "172.16.0.0/12"))  # as the review page proposes it
+    rule = {"direction": "in", "proto": "icmp", "from": 0, "to": 65535, "source": "10.0.0.0/8"}
+    res = con.propose({"account": ACCOUNT, "region": REGION, "reason": "no longer pinged",
+                       "changes": [{"group": WEB, "op": "remove", "rule": rule}]})
+    st = con.store()
+    try:
+        (c,) = st._request(res["id"])["changes"]
+    finally:
+        st.close()
+    assert (c["rule"]["from"], c["rule"]["to"]) == (0, -1)
+
+
+def test_the_review_pages_propose_adds_follow_the_kind_their_removes_decide(tmp_path, _data_dir):
+    con = _console(tmp_path, _icmp(0, "10.0.0.0/8"), _icmp(-1, "172.16.0.0/12"))  # both kinds, two sources
+    spell = {"direction": "in", "proto": "1", "from": 0, "to": 65535}  # as the review page sends a fitted rule
+    res = con.propose({"account": ACCOUNT, "region": REGION, "reason": "fitted by the review", "changes": [
+        {"group": WEB, "op": "remove", "rule": {**spell, "source": "172.16.0.0/12"}},
+        {"group": WEB, "op": "add", "rule": {**spell, "source": "172.16.1.0/24"}}]})  # fmt: skip
+    st = con.store()
+    try:
+        got = sorted((c["op"], c["rule"]["from"], c["rule"]["to"]) for c in st._request(res["id"])["changes"])
+    finally:
+        st.close()
+    assert got == [("add", -1, -1), ("remove", -1, -1)]
+
+
+def test_an_icmp_rule_added_alone_is_decided_by_any_code_rules_of_its_direction_and_protocol(tmp_path, _data_dir):
+    con = _console(tmp_path, _icmp(-1, "10.0.0.0/8"), _icmp(0, "172.16.0.0/12", hi=0), _icmp(0, "2001:db8::/32", "icmpv6"),
+                   _icmp(8, "192.0.2.0/24"), out=[_icmp(0, "192.168.0.0/16")])  # fmt: skip
+    rule = {"direction": "in", "proto": "icmp", "from": 0, "to": 65535, "source": "10.2.0.0/16"}
+    res = con.propose({"account": ACCOUNT, "region": REGION, "reason": "ping from the new subnet",
+                       "changes": [{"group": WEB, "op": "add", "rule": rule}]})
+    st = con.store()
+    try:
+        (c,) = st._request(res["id"])["changes"]
+    finally:
+        st.close()
+    assert (c["rule"]["from"], c["rule"]["to"]) == (-1, -1)
+
+
+@pytest.mark.parametrize("perm", [
+    {"IpProtocol": "icmpv6", "FromPort": 128, "ToPort": -1, "Ipv6Ranges": [{"CidrIpv6": "2001:db8::/32"}]},
+    {"IpProtocol": "icmpv6", "FromPort": -1, "ToPort": -1, "Ipv6Ranges": [{"CidrIpv6": "2001:db8::/32"}]},
+])  # fmt: skip
+def test_tighten_spells_an_icmpv6_rule_as_the_database_holds_it(tmp_path, monkeypatch, _data_dir, perm):
+    con = _console(tmp_path, perm)
+    v = _verdict(perm, source="2001:db8::/32", suggest=["2001:db8:1::/48"])
+    monkeypatch.setattr(con, "verdicts", lambda a, r="": {"read": True, "days": 30, "rules": [v]})
+    lo = perm["FromPort"]
+    assert _tightened(con, v) == [("add", lo, -1, "2001:db8:1::/48"), ("remove", lo, -1, "2001:db8::/32")]
+
+
+@pytest.mark.parametrize("perm", [
+    {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+    {"IpProtocol": "udp", "FromPort": 1000, "ToPort": 2000, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+    {"IpProtocol": "-1", "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+    {"IpProtocol": "icmp", "FromPort": 8, "ToPort": -1, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+    {"IpProtocol": "icmp", "FromPort": -1, "ToPort": -1, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+    {"IpProtocol": "50", "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+    {"IpProtocol": "icmpv6", "FromPort": 128, "ToPort": -1, "Ipv6Ranges": [{"CidrIpv6": "2001:db8::/32"}]},
+    {"IpProtocol": "icmpv6", "FromPort": -1, "ToPort": -1, "Ipv6Ranges": [{"CidrIpv6": "2001:db8::/32"}]},
+])  # fmt: skip
+def test_hit_key_spells_a_database_rule_as_the_review_keys_it(perm):
+    (rule,) = sg_db.rules_from_permissions([perm], sg_db.IN)
+    src = rule[4]  # the review keys the rule by its own source
+    assert f"{REGION}|{sg_db.hit_key(WEB, rule)}" == _verdict(perm, source=src)["key"]

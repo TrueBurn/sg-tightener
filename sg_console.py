@@ -3429,15 +3429,35 @@ class Console:
         for r in chosen:
             old = {"direction": "in", "proto": r["proto"], "from": r["from"], "to": r["to"], "source": r["source"],
                    "description": r["desc"]}  # fmt: skip
-            changes.append({"group": r["group"], "op": "remove", "rule": old})
+            span = {}
+            if sg_db._proto(r["proto"]) in ("icmp", "icmpv6") and (r["from"], r["to"]) == (0, 65535):
+                kind = self._icmp_kind(account, region, r["group"], (sg_db.IN, sg_db._proto(r["proto"]), 0, 65535, r["source"]),
+                                       exact=True)  # decided by the rule this verdict is about, and its new rules follow it
+                span = {"from": kind, "to": -1}
+            changes.append({"group": r["group"], "op": "remove", "rule": {**old, **span}})
             for n in r["new"]:
-                changes.append({"group": r["group"], "op": "add", "rule": {"direction": "in", **n, "description": r["desc"]}})
+                changes.append({"group": r["group"], "op": "add", "rule": {"direction": "in", **n, **span, "description": r["desc"]}})
         cut = sum(r["cut_addresses"] for r in chosen)
         reason = str(body.get("reason") or "").strip() or (
             f"Tighten {len(chosen)} rule(s) to what {plan['days'] or '?'} days of VPC flow logs show in use "
             f"({cut:,} fewer IP addresses let in)")
         return {**self.propose({"account": account, "region": region, "changes": changes, "reason": reason,
                                 "ticket": body.get("ticket") or ""}), "rules": len(chosen), "cut_addresses": cut}
+
+    def _icmp_kind(self, account: str, region: str, gid: str, rule, exact: bool) -> int:
+        """0 or -1: whether the review's ICMP 0 to 65535 (type 0 with any code and every type look the same there)
+        is type 0 or every type, from the group's own any-code rules of that direction and protocol: from the
+        rule's own source when ``exact`` (a rule to remove), else from any source. Both or neither is refused."""
+        st = self.store()
+        try:
+            held = st.rules(account, region, gid, "desired")
+        finally:
+            st.close()
+        kinds = {q[2] for q in held if q[:2] == rule[:2] and q[2] in (0, -1) and q[3] == -1 and (not exact or q[4] == rule[4])}
+        if len(kinds) != 1:
+            raise ConsoleError(400, f"{gid}: cannot tell whether {rule[1]} 0-65535 from {rule[4]} is type 0 or every "
+                                    f"type: the group holds {'both' if kinds else 'neither'}{' from it' if exact else ''}")
+        return kinds.pop()
 
     def propose(self, body: dict) -> dict:
         account, region = _need(body, "account"), _need(body, "region")
@@ -3455,6 +3475,20 @@ class Console:
             changes.append((_need(c, "group"), c.get("op"), rule, str(r.get("description") or "")))
         if not changes:
             raise ConsoleError(400, "no change given")
+        # the review spells ICMP "any code" as 0 to 65535: removes first, each decided by its own source, then the
+        # adds, which follow the one kind this request removes in that group, or else the group's rules decide
+        removed: dict = {}
+        for removes in (True, False):
+            for i, (gid, op, rule, desc) in enumerate(changes):
+                if (op == "remove") != removes or rule[1] not in ("icmp", "icmpv6") or rule[3] != 65535:
+                    continue
+                kind, kinds = rule[2], removed.setdefault((gid, *rule[:2]), set())
+                if not kind:
+                    kind = kinds.copy().pop() if not removes and len(kinds) == 1 else \
+                        self._icmp_kind(account, region, gid, rule, exact=removes)
+                    if removes:
+                        kinds.add(kind)
+                changes[i] = (gid, op, (rule[0], rule[1], kind, -1, rule[4]), desc)
         actor = self.actor()
         st = self.store()
         try:
@@ -3544,7 +3578,8 @@ class Console:
         except Exception as exc:  # noqa: BLE001 - apply still runs, ranked by addresses alone
             LOG.warning("no flow-log hits for the apply order of %s: %s", account, exc)
             return {}
-        return {f"{r['group']}|{r['proto']}|{r['from']}|{r['to']}|{r['source']}": (int(r.get("flows") or 0), r.get("last_used"))
+        return {sg_db.hit_key(r["group"], (sg_db.IN, r["proto"], r["from"], r["to"], r["source"])):
+                (int(r.get("flows") or 0), r.get("last_used"))
                 for r in rules if r.get("status") != "not logged" and not r.get("cut") and r.get("flows") is not None}
 
     def apply_preview(self, body: dict) -> dict:
@@ -3585,7 +3620,7 @@ class Console:
                  "instances": sorted({a["instance"] or a["eni"] for a in on.get(gid, [])})[:8],
                  "requests": [{"id": q["id"], "reason": q["reason"], "ticket": q.get("ticket") or ""} for q in asked
                               if _asks(q, gid, op, rule)]}  # fmt: skip
-            ev = plan.get(f"{region}|{gid}|{proto}|{lo}|{hi}|{src}") if op == "remove" and d == sg_db.IN else None
+            ev = plan.get(f"{region}|{sg_db.hit_key(gid, rule)}") if op == "remove" and d == sg_db.IN else None
             if ev:
                 left = wanted.get(gid) or {}
                 lost = [x for x in ev.get("top") or [] if x and not any(_covers(r, x, proto, lo, hi) for r in left)]
