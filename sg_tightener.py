@@ -37,6 +37,7 @@ Usage:
   sg_tightener.py plan     --region <r> --approved approved.json
                            [--max-rules 60] [--tolerance 0.30]
                            [--prefix-threshold 24] [--min-prefix 32]
+                           [--scanner <cidr> ...]
                            [--out plan.json]
   sg_tightener.py apply    --plan plan.json [--region <r>] [--yes]
   sg_tightener.py revert   --manifest manifest-<ts>.json [--yes]
@@ -218,6 +219,7 @@ def wide_public_v4(cidr) -> bool:
 
 
 DEFAULT_PREFIX_THRESHOLD = 24
+EPHEMERAL = 32768  # ports from here up: where replies to a host's own connections land (sg_review folds them here)
 DEFAULT_MIN_PREFIX = 32  # the narrowest IPv4 replacement plan writes: /32, one address (no floor)
 # IPv6: a client is kept as its /64, the size of one subnet. Its own address changes within that /64 every
 # day or so (temporary addresses, RFC 8981), so a /128 rule would break it. An IPv6 rule wider than a /64 is
@@ -1813,6 +1815,8 @@ def privatelink_provider_groups(
     return out
 
 
+REPLIES_ONLY_REASON = ("only approved scanners and replies to this group's own connections reached it: no client "
+                       "was seen, and a port alone cannot tell a reply from a client of a service on a high port")
 NO_INTERFACE_REASON = ("on no network interface: no traffic can reach it, so the flow log says nothing about "
                        "its rules")
 
@@ -1885,6 +1889,7 @@ def build_plan(
     own_v6: Iterable[str] = (),
     v6_prefix_threshold: int = DEFAULT_V6_PREFIX_THRESHOLD,
     min_prefix: int = DEFAULT_MIN_PREFIX,
+    scanners: Iterable[str] = (),
 ) -> dict:
     """Plan replacements for every eligible rule, scoped to that rule.
 
@@ -1922,6 +1927,17 @@ def build_plan(
     left out of the plan: revoking it and writing it again would only drop
     its description, and a change request made from such a plan would keep
     the removal alone.
+
+    A group whose only evidence for its eligible rules, among the flows that
+    reached its own interfaces, is replies (to ports from EPHEMERAL up: the
+    host opened those connections, and security groups admit replies
+    whatever the rules say) or sources in ``scanners`` (approved scanner
+    IPv4 ranges) is held back in ``skipped_groups`` rather than narrowed to
+    those sources as if they were clients. A port alone cannot tell a reply
+    from a client of a service that really listens on a high port, so such a
+    service is held back too, which is the safe side. approved.json flows
+    carry no srcport or tcp-flags, so the port is the only reply signal here.
+
     A replacement already covered by a rule the
     plan leaves in place (same protocol and ports) is dropped: it adds
     nothing, and authorising a duplicate fails after the revoke has run.
@@ -1933,6 +1949,7 @@ def build_plan(
     if type(min_prefix) is not int or not 1 <= min_prefix <= 32:
         raise ValueError(f"min_prefix must be a whole IPv4 prefix length, 1 to 32, not {min_prefix!r}")
     skip = dict(skip or {})
+    scanner_nets = [ipaddress.IPv4Network(c, strict=False) for c in scanners]
     if interfaces is not None:
         carried = {g.get("GroupId") for eni in interfaces for g in eni.get("Groups", [])}
         for sg in sgs:
@@ -1960,6 +1977,10 @@ def build_plan(
             v6_cache[ip] = addrs[0] if addrs else None
         return v6_cache[ip]
 
+    def _reply_or_scanner(f: dict) -> bool:
+        port, src = f.get("dstport"), _private(f["src"])
+        return (port is not None and port >= EPHEMERAL) or (src is not None and any(src in n for n in scanner_nets))
+
     plan_groups = []
     for sg in sgs:
         eligible = _eligible_rules(sg, prefix_threshold)
@@ -1986,8 +2007,10 @@ def build_plan(
         # One unit per eligible rule: the observed private sources inside it
         # that reached this group (or cannot be tied to any interface) on a
         # protocol and port the rule admits.
-        evidence = by_group.get(sg["GroupId"], []) + everywhere
+        tied = by_group.get(sg["GroupId"], [])
+        evidence = tied + everywhere
         units = []
+        counted = []  # flows to this group's own interfaces that are evidence for one of its eligible rules
         for key, rules in revokes_per_proto_port.items():
             matching = [f for f in evidence if flow_matches_rule(f, *key)]
             for r in rules:
@@ -1996,6 +2019,12 @@ def build_plan(
                 inside = sorted({a for a in (pick(f["src"]) for f in matching)
                                  if a is not None and a in net})
                 units.append((key, net, [str(a) for a in inside]))
+                counted += [f for f in tied if pick(f["src"]) is not None and pick(f["src"]) in net
+                            and flow_matches_rule(f, *key)]
+        if counted and all(_reply_or_scanner(f) for f in counted):
+            skipped.append({"group_id": sg["GroupId"], "group_name": sg.get("GroupName"), "reason": REPLIES_ONLY_REASON})
+            LOG.warning("%s: not planned: %s", sg["GroupId"], REPLIES_ONLY_REASON)
+            continue
 
         # Share the budget so the group as a whole grants the fewest
         # addresses nobody was seen using: each rule's cover says what every
@@ -2201,10 +2230,11 @@ def plan_from_approved(approved: dict, region: str, **kw) -> dict:
     reads the region's network interfaces. A v1 file has no destinations and
     is planned per rule, with a warning.
 
-    Three kinds of group are never planned (see ``skipped_groups``): groups the
+    Four kinds of group are never planned (see ``skipped_groups``): groups the
     analysed flow logs do not cover, groups on NLBs behind PrivateLink
-    endpoint services, whose consumers no flow log here can show, and groups
-    on no network interface (see build_plan).
+    endpoint services, whose consumers no flow log here can show, groups
+    on no network interface, and groups reached only by replies and
+    approved scanners (see build_plan).
     """
     sgs = _list_security_groups(region)
     interfaces = _list_network_interfaces(region)
@@ -2548,6 +2578,17 @@ def _prefix_length(text: str) -> int:
     return int(text)
 
 
+def _scanner_cidr(text: str) -> str:
+    try:
+        net = ipaddress.IPv4Network(text, strict=False)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be an IPv4 address or CIDR, such as 10.20.30.0/24") from None
+    if not any(net.subnet_of(b) for b in RFC1918_BLOCKS):  # only private sources are evidence; 0.0.0.0/0 would hold every group
+        raise argparse.ArgumentTypeError(
+            "must be inside a private range (" + ", ".join(map(str, RFC1918_BLOCKS)) + "): only private sources count")
+    return str(net)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sg_tightener.py", description=__doc__.splitlines()[0])
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -2573,6 +2614,9 @@ def _build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--min-prefix", type=_prefix_length, default=DEFAULT_MIN_PREFIX, metavar="N",
                     help="narrowest IPv4 replacement to write: 24 grants a source's /24 rather than its /32, never "
                          "past the rule replaced (default 32: no floor)")
+    pl.add_argument("--scanner", type=_scanner_cidr, action="append", default=[], metavar="CIDR",
+                    help="an approved scanner's IPv4 range (repeat for more): a group reached only by scanners and "
+                         "replies to its own connections is held back, not narrowed to them")
     pl.add_argument("--out", default="plan.json")
 
     ap = sub.add_parser("apply", help="execute a plan")
@@ -2631,6 +2675,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tolerance=args.tolerance,
             prefix_threshold=args.prefix_threshold,
             min_prefix=args.min_prefix,
+            scanners=args.scanner,
         )
         _write_json(args.out, plan, caller_arn())
         LOG.info(
