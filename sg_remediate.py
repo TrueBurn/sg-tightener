@@ -19,6 +19,7 @@ import json
 import sg_assets
 import sg_db
 import sg_review
+import sg_tightener
 
 DAY = 86400
 DEFAULT_DAYS = 90
@@ -34,27 +35,15 @@ class RemediateError(Exception):
 
 # ------------------------------------------------------------------------------------------- one rule
 def port_ranges(rule: dict, used: list) -> list | None:
-    """The ports a rule needs, as ranges, from the (protocol, port) seen through it: None when it cannot be
-    narrowed (all protocols, one port already, nothing seen, or too many gaps to be worth it)."""
-    proto, lo, hi = str(rule["proto"]), int(rule["from"]), int(rule["to"])
-    if proto not in ("6", "17") or hi <= lo:
-        return None
-    eph = sg_review.EPHEMERAL
-    # Records folded into EPHEMERAL itself are replies to connections the interface opened. Security groups are
-    # stateful, so replies need no inbound rule: they are left out, and a rule is narrowed to the real ports seen.
-    ports = sorted({int(p) for pr, p in used if str(pr) == proto and lo <= int(p) <= hi and int(p) != eph})
-    if not ports:
-        return None
-    out: list = []
-    for p in ports:
-        a, b = p, p
-        if out and a <= out[-1][1] + 1:
-            out[-1][1] = max(out[-1][1], b)
-        else:
-            out.append([a, b])
-    if len(out) > 8 or sum(b - a + 1 for a, b in out) >= hi - lo + 1:
-        return None
-    return out
+    """The [protocol, from, to] a rule needs, from the (protocol, port) seen through it: None to leave its protocol
+    and ports as they are. The same as plan's (sg_tightener.narrow_ports): a TCP or UDP rule narrowed inside its
+    range, an all-traffic rule to the TCP and UDP ports seen when nothing else was seen through it (ICMP or any
+    other protocol keeps it all traffic), replies (EPHEMERAL, where sg_review folds them) left out, and None for
+    one port already, nothing seen, too many gaps to be worth it, or a list sg_review cut short."""
+    if len(used) >= sg_review.PORTS_USED_KEPT:
+        return None  # sg_review keeps no more than this many: ports past its cut would lose their access
+    got = sg_tightener.narrow_ports(rule["proto"], rule["from"], rule["to"], used)
+    return [list(x) for x in got] if got else None
 
 
 def _cidr_size(cidr: str) -> int:
@@ -83,28 +72,28 @@ def _internal(source: str, total: int) -> int:
     return min(n, total)
 
 
-def plan_rule(r: dict) -> dict:
+def plan_rule(r: dict, ports: bool = True) -> dict:
     """One rule of the review's table: the old rule, the new rules (None to leave it, [] to remove it) and what
-    goes."""
-    span = 1 if str(r["proto"]) in ("-1", "1") else int(r["to"]) - int(r["from"]) + 1
+    goes. Without ``ports`` it is narrowed by source only, its protocol and ports kept."""
+    span = 1 if str(r["proto"]) == "1" else int(r["to"]) - int(r["from"]) + 1  # all traffic: as many as TCP 0-65535
     status = r.get("status", "")
     cidrs = list(r.get("suggest") or [])
-    ranges = port_ranges(r, r.get("ports_used") or []) if status in ("tighten", "used") else None
+    ranges = port_ranges(r, r.get("ports_used") or []) if ports and status in ("tighten", "used") else None
     if status == "unused":
         action, new = "remove", []
     elif status == "tighten" and cidrs:
         action = "tighten"
-        new = [{"proto": str(r["proto"]), "from": a, "to": b, "source": c}
-               for c in cidrs for a, b in (ranges or [[int(r["from"]), int(r["to"])]])]  # fmt: skip
+        new = [{"proto": p, "from": a, "to": b, "source": c}
+               for c in cidrs for p, a, b in (ranges or [[str(r["proto"]), int(r["from"]), int(r["to"])]])]  # fmt: skip
     elif status == "used" and ranges:
         action = "ports"
-        new = [{"proto": str(r["proto"]), "from": a, "to": b, "source": r["source"]} for a, b in ranges]
+        new = [{"proto": p, "from": a, "to": b, "source": r["source"]} for p, a, b in ranges]
     else:
         action = "keep" if status == "used" else "open" if status == "open" else "wait"
         new = None
     allowed = int(r.get("allowed") or 0)
     new_addr = 0 if new == [] else int(r.get("suggest_size") or allowed) if action == "tighten" else allowed
-    new_ports = 0 if new == [] else sum(b - a + 1 for a, b in ranges) if ranges else span
+    new_ports = 0 if new == [] else sum(b - a + 1 for _p, a, b in ranges) if ranges else span
     internal = _internal(r["source"], allowed)
     if new is None:
         new_internal = internal
@@ -193,10 +182,11 @@ def plan(doc: dict, days: int, groups: dict, assets: dict, start: float | None =
     start, end = bounds(doc, days, start, end)
     days = max(1, round((end - start) / DAY)) if stored(doc) else days
     w, have = window(doc, days, start, end)
-    rows = [plan_rule(r) for r in (sg_review.build(w, "24h", "", "", sg_review.load_names()).get("rules") or [])] if w["chunks"] else []
+    reviewed = (sg_review.build(w, "24h", "", "", sg_review.load_names()).get("rules") or []) if w["chunks"] else []
     by_group: dict = {}
-    for r in rows:
-        by_group.setdefault((r["region"], r["group"]), []).append(r)
+    for x in reviewed:
+        by_group.setdefault((x["region"], x["group"]), []).append(x)
+    limit = sg_review.tighten_prefs()["max_rules"]
     out = []
     for region in sorted(groups):
         on: dict = {}
@@ -204,9 +194,10 @@ def plan(doc: dict, days: int, groups: dict, assets: dict, start: float | None =
             for g in a.get("groups") or []:
                 on.setdefault(g, []).append(a)
         for gid, g in sorted(groups[region].items()):
-            rs = by_group.get((region, gid), [])
+            rs = [plan_rule(x) for x in by_group.get((region, gid), [])]
             if not on.get(gid) and not rs:
                 continue  # on no interface: protects nothing, left out
+            rs = _within_limit(region, gid, rs, by_group.get((region, gid), []), groups, limit)
             acts = [r for r in rs if r["action"] in ACTIONABLE]
             mix: dict = {}
             for r in rs:
@@ -233,6 +224,39 @@ def plan(doc: dict, days: int, groups: dict, assets: dict, start: float | None =
             "from": start, "to": end, "stored_from": have_range[0] if have_range else None,
             "stored_to": have_range[1] if have_range else None,
             "totals": totals(out, merges, groups), "categories": [{"key": k, "name": sg_review.CAT_NAME[k]} for k in sg_review.CATS]}  # fmt: skip
+
+
+def _within_limit(region: str, gid: str, rs: list, reviewed: list, groups: dict, limit: int) -> list:
+    """A group's rules with ports narrowed, unless that takes it past ``limit`` rules (the rules per group plans
+    are fitted to) and source only would not go as far: each source gets a rule per port range, so ports can
+    multiply the rules sources were fitted to. Then, one at a time, the rule whose ports cost the group the most
+    rules is narrowed by source only, ports kept, and says why, until the group fits or no rule left saves one
+    alone; then the rest go together if that saves rules, and any that saved nothing get their ports back. A rule
+    whose ports cost the group nothing keeps them."""
+    def count(cur: list) -> int:
+        return len(after({"region": region, "id": gid, "rules": cur}, groups))
+
+    need = count(rs)
+    if need <= limit:
+        return rs
+    alt = [plan_rule(x, ports=False) for x in reviewed]
+    cur, have = list(rs), need
+    while have > limit:
+        tries = [(count(cur[:i] + [alt[i]] + cur[i + 1:]), i) for i in range(len(cur)) if cur[i] is rs[i]]
+        best = min(tries, default=None)
+        if best is None or best[0] >= have:
+            break
+        have, i = best
+        cur[i] = alt[i]
+    rest = [alt[i] if cur[i] is rs[i] else cur[i] for i in range(len(cur))]
+    if have > limit and count(rest) < have:  # rules that write the same ports only save one together
+        cur, have = rest, count(rest)
+        for i in range(len(cur)):  # then any rule that went for nothing gets its ports back
+            back = cur[:i] + [rs[i]] + cur[i + 1:]
+            if cur[i] is not rs[i] and count(back) <= have:
+                cur = back
+    why = f"Ports left as they are: narrowing them too would give the group {need} rules, more than {limit}."
+    return [{**b, "note": f"{b['note']} {why}".strip()} if a is not b else b for a, b in zip(rs, cur)]
 
 
 def after(g: dict, groups: dict) -> set:

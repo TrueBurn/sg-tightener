@@ -254,6 +254,7 @@ ROWS = 10000  # the most rows one Logs Insights query returns
 INSIGHTS_MAX_GROUPS = 50  # the most log groups one Logs Insights query reads
 MIN_SPLIT = 60  # a slice that hits ROWS is halved while longer than this (the busiest VPCs read: under 4 minutes)
 EPHEMERAL = sg_tightener.EPHEMERAL  # 32768: ports from here up are folded into one: replies to the account's own connections land there
+PORTS_USED_KEPT = 200  # (protocol, port) pairs kept per rule: a rule with this many is not narrowed by port
 PRIVATE_V4 = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
 PRIVATE_V6 = ("fc00::/7", "fe80::/10")  # unique local and link-local: never routed on the internet
 NEEDED = ("srcaddr", "dstaddr", "dstport", "protocol", "action", "interface_id")
@@ -4335,8 +4336,12 @@ def _rules_table(doc, groups, enis, accepted_rows, seen, seen_iv, lab, region_fi
                         hit = True
                     if hit:
                         dports.add((str(proto), int(dport)))
-                unattr = {src for (proto, dport), got in deleted_here.items() if got and port_matches(rule, proto, dport)
-                          for _n, src in _within(got, ivs)}  # fmt: skip
+                unattr: set = set()  # sources seen only on interfaces since deleted: kept, so their ports are too
+                for (proto, dport), got in deleted_here.items():
+                    inside = _within(got, ivs) if got and port_matches(rule, proto, dport) else []
+                    if inside:
+                        unattr.update(src for _n, src in inside)
+                        dports.add((str(proto), int(dport)))
                 n_seen = sum(bisect_right(seen_ints, b) - bisect_right(seen_ints, a - 1) for a, b in ivs)
                 never_iv = sg_ipintel.subtract(ivs, seen_iv)
                 never = sg_ipintel.size(never_iv)
@@ -4356,7 +4361,7 @@ def _rules_table(doc, groups, enis, accepted_rows, seen, seen_iv, lab, region_fi
                               for s, h in sorted(here.items(), key=lambda kv: -kv[1][0])[:8]]  # fmt: skip
                 row["mix"] = _mix(here, lab)
                 row["ext"] = _external(here)
-                row["ports_used"] = sorted(dports)[:200]  # (protocol, port) seen through the rule: narrows a port range
+                row["ports_used"] = sorted(dports)[:PORTS_USED_KEPT]  # (protocol, port) seen through the rule: narrows its ports
                 row["status"], row["note"] = _status(row, rule, entry, logged, g, cut_regions, days, lb_public)
                 _mark_cut(row, g, cut_regions)
                 if not entry.startswith("pl-"):  # for the Tighten panel: who used it, and when last
