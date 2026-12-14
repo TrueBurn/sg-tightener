@@ -4336,8 +4336,12 @@ def _rules_table(doc, groups, enis, accepted_rows, seen, seen_iv, lab, region_fi
                         hit = True
                     if hit:
                         dports.add((str(proto), int(dport)))
-                unattr = {src for (proto, dport), got in deleted_here.items() if got and port_matches(rule, proto, dport)
-                          for _n, src in _within(got, ivs)}  # fmt: skip
+                unattr: set = set()  # sources seen only on interfaces since deleted: kept, so their ports are too
+                for (proto, dport), got in deleted_here.items():
+                    inside = _within(got, ivs) if got and port_matches(rule, proto, dport) else []
+                    if inside:
+                        unattr.update(src for _n, src in inside)
+                        dports.add((str(proto), int(dport)))
                 n_seen = sum(bisect_right(seen_ints, b) - bisect_right(seen_ints, a - 1) for a, b in ivs)
                 never_iv = sg_ipintel.subtract(ivs, seen_iv)
                 never = sg_ipintel.size(never_iv)

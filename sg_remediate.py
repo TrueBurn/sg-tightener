@@ -41,7 +41,7 @@ def port_ranges(rule: dict, used: list) -> list | None:
     other protocol keeps it all traffic), replies (EPHEMERAL, where sg_review folds them) left out, and None for
     one port already, nothing seen, too many gaps to be worth it, or a list sg_review cut short."""
     if len(used) >= sg_review.PORTS_USED_KEPT:
-        return None  # cut at the busiest ports' end: a port past the cut would lose its access
+        return None  # sg_review keeps no more than this many: ports past its cut would lose their access
     got = sg_tightener.narrow_ports(rule["proto"], rule["from"], rule["to"], used)
     return [list(x) for x in got] if got else None
 
@@ -227,17 +227,21 @@ def plan(doc: dict, days: int, groups: dict, assets: dict, start: float | None =
 
 
 def _within_limit(region: str, gid: str, rs: list, reviewed: list, groups: dict, limit: int) -> list:
-    """A group's rules narrowed by source only, ports kept, when narrowing ports too would take it past ``limit``
-    rules (the rules per group plans are fitted to) and source only would not go as far: each source gets
-    a rule per port range, so ports can multiply the rules that sources were fitted to."""
+    """A group's rules with ports narrowed, unless that takes it past ``limit`` rules (the rules per group plans
+    are fitted to) and source only would not go as far: each source gets a rule per port range, so ports can
+    multiply the rules sources were fitted to. Then the rules whose ports multiply them are narrowed by source
+    only, ports kept, and say why; a rule whose ports add no rule keeps them."""
     need = len(after({"region": region, "id": gid, "rules": rs}, groups))
     if need <= limit:
         return rs
-    alt = [plan_rule(x, ports=False) for x in reviewed]
+    def rules(r: dict) -> int:  # what a rule becomes, as AWS counts it: kept as it is, it is still one
+        return 1 if r["new"] is None else len(r["new"])
+
+    alt = [b if rules(a) > rules(b) else a for a, b in zip(rs, (plan_rule(x, ports=False) for x in reviewed))]
     if need <= len(after({"region": region, "id": gid, "rules": alt}, groups)):
         return rs
     why = f"Ports left as they are: narrowing them too would give the group {need} rules, more than {limit}."
-    return [{**b, "note": f"{b['note']} {why}".strip()} if a["new"] != b["new"] else b for a, b in zip(rs, alt)]
+    return [{**b, "note": f"{b['note']} {why}".strip()} if a is not b else b for a, b in zip(rs, alt)]
 
 
 def after(g: dict, groups: dict) -> set:

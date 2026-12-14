@@ -96,20 +96,31 @@ example, an all-traffic rule from `10.0.0.0/8` that only ever carried TCP
 `10.1.2.0/24`, where before it became all traffic from `10.1.2.0/24`.
 
 * Replies (ports from 32768 up) are left out: a stateful security group admits
-  them whatever its rules say.
+  them whatever its rules say. A flow log cannot tell a reply from a client of
+  a service that really listens there, so such a port is cut too whenever a
+  lower port was seen through the rule (Windows dynamic RPC, 49152 up, is the
+  common case: its endpoint mapper on 135 is kept, the dynamic ports are not).
+  `sg_viz.py overlay` marks those connections as ones the plan would stop.
+  Only high ports seen leaves the rule's ports as they are.
 * An all-traffic rule stays all traffic, narrowed by source only, when ICMP or
   any other protocol was seen through it, or when a record has no protocol or
   port (an `approved/v1` file, or an address added to `ips` by hand).
 * A rule keeps its ports when the ports seen need more than 8 ranges, or
   would cover the whole rule.
 * Every replacement of a rule gets every port seen through that rule, from any
-  of its sources. When that comes to more rules than the group's budget, the
-  whole group is narrowed by source only and the plan says why under
-  `ports_kept`.
+  of its sources, except the probes of approved scanners (`plan --scanner`):
+  a scanner keeps its source, on the clients' ports. When that comes to more
+  rules than the group's budget, and narrowing by source only would need
+  fewer, the whole group is narrowed by source only and the plan says why
+  under `ports_kept`.
+* An all-traffic rule cut to TCP and UDP no longer admits ICMP. Path MTU
+  discovery needs ICMP "fragmentation needed" to reach the host; if none was
+  seen in the window, it is cut with the rest. Add an ICMP rule if the
+  host's paths need it.
 * IPv6 replacements keep their protocol and ports.
 
-The console's **Remediate** narrows ports the same way (one shared function,
-`narrow_ports`).
+The console's **Remediate**, and `sg_db.py asset-plan` (which uses `plan`),
+narrow ports the same way (one shared function, `narrow_ports`).
 
 The trade-off is the one source narrowing already makes: a client that uses
 a port or protocol only rarely, and not inside the flow-log window, loses

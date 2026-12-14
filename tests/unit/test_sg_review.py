@@ -1,5 +1,6 @@
 """sg_review: planning, queries, rule history, the report, the page and the CLI (no AWS, no network)."""
 
+import copy
 import json
 import time
 from datetime import datetime, timezone
@@ -1604,3 +1605,17 @@ def test_coverage_measures_today_up_to_the_scan_not_up_to_now():
     assert by["111122223333"]["as_of"] == midnight + 11.5 * 3600 and got["as_of"] == by["111122223333"]["as_of"]
     assert by["999988887777"]["cells"][0] < 100 and by["999988887777"]["as_of"] is None, "no scan time: up to now"
 
+
+
+def test_ports_seen_on_a_deleted_interface_count_for_the_rule_that_keeps_its_source(report):
+    """A source seen only on an interface since deleted is kept (unattributed), so the port it used must be among
+    the rule's ports_used too: narrowed to the others' ports, the rule would keep the source and cut its port."""
+    doc = copy.deepcopy(report[0])
+    rule = next(r for r in doc["regions"]["eu-west-1"]["snapshot"]["groups"]["sg-0app0000000000001"]["rules"]
+                if "10.0.0.0/8" in (r.get("cidrs") or []))
+    rule.update({"proto": "6", "from": 0, "to": 65535})
+    doc["chunks"][-1]["rows"].append(["10.20.9.9", "10.20.2.250", "eni-0gone", "6", 7777, "ACCEPT", 50])
+    row = next(r for r in sg_review.build(doc, "3m", "", demo_sg.INTERNAL)["rules"]
+               if r["group"] == "sg-0app0000000000001" and r["source"] == "10.0.0.0/8")
+    assert row["unattributed"] >= 1 and row["proto"] == "6"
+    assert ("6", 7777) in {tuple(p) for p in row["ports_used"]}

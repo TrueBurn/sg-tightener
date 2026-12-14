@@ -1706,3 +1706,41 @@ class TestPortsNarrowed:
                           [_flow("10.1.2.3", "10.2.0.10", 1433)], min_prefix=23)
         assert self._authorised(plan) == {("tcp", 1433, 1433, "10.1.2.0/23")}
         assert plan["groups"][0]["revoke"] == [{"IpProtocol": "-1", "IpRanges": [{"CidrIp": "10.1.2.0/23"}]}]
+
+    @pytest.mark.parametrize("max_rules", [2, 3, 4])
+    @pytest.mark.parametrize("tolerance", [0.0, 0.3])
+    def test_ports_narrowed_onto_another_rule_never_revoke_and_write_it_again(self, max_rules, tolerance):
+        """The all-traffic rule's replacement on TCP 1433 can come to exactly the TCP 1433 rule from 10.1.0.0/16.
+        Revoked and written again, a change request made from the plan keeps the removal alone (the add is of a
+        rule still wanted), and both sources lose the port. That rule stays instead."""
+        import sg_db
+        flows = [_flow("10.1.0.5", "10.2.0.10", 1433), _flow("10.1.255.5", "10.2.0.10", 1433)]
+        plan = build_plan([_group("sg-db", self.ALL, _rule(1433, "10.1.0.0/16"))], ["10.1.0.5", "10.1.255.5"],
+                          flows=flows, interfaces=self.ENIS, tolerance=tolerance, max_rules=max_rules)
+        changes = sg_db.plan_changes(plan, "111122223333")
+        removed, added = ({r for _g, op, r, _d in changes if op == o} for o in ("remove", "add"))
+        assert not removed & added, sorted(removed & added)
+        assert ("in", "-1", -1, -1, "10.0.0.0/8") in removed
+
+    def test_ports_are_narrowed_when_source_only_needs_no_fewer_rules(self):
+        """Budget 1 (one untouched rule of 2), two TCP ranges each used on one port: by source only it is two
+        rules as well, so falling back would give up the ports and save nothing."""
+        sg = _group("sg-db", _rule(1000, "10.0.0.0/8", to_port=2000), _rule(3000, "10.0.0.0/8", to_port=4000),
+                    _rule(22, "10.9.9.9/32"))
+        (g,) = build_plan([sg], ["10.1.2.3"], flows=[_flow("10.1.2.3", "10.2.0.10", 1433), _flow("10.1.2.3", "10.2.0.10", 3306)],
+                          interfaces=self.ENIS, tolerance=0.0, max_rules=2)["groups"]
+        assert self._authorised({"groups": [g]}) == {("tcp", 1433, 1433, "10.1.2.3/32"), ("tcp", 3306, 3306, "10.1.2.3/32")}
+        assert "ports_kept" not in g
+
+    def test_each_rule_gets_the_ports_seen_through_it_not_another_rules(self):
+        two = [self.ALL, {"IpProtocol": "-1", "IpRanges": [{"CidrIp": "172.16.0.0/12"}]}]
+        plan = build_plan([_group("sg-db", *two)], ["10.1.2.3", "172.16.5.5"], interfaces=self.ENIS, tolerance=0.0,
+                          flows=[_flow("10.1.2.3", "10.2.0.10", 1433), _flow("172.16.5.5", "10.2.0.10", 22)])
+        assert self._authorised(plan) == {("tcp", 1433, 1433, "10.1.2.3/32"), ("tcp", 22, 22, "172.16.5.5/32")}
+
+    def test_an_approved_scanners_probes_are_no_clients_ports(self):
+        flows = [_flow("10.1.2.3", "10.2.0.10", 1433), _flow("10.9.9.9", "10.2.0.10", 22), _flow("10.9.9.9", "10.2.0.10", 3389)]
+        plan = self._plan(self.ALL, flows, scanners=["10.9.9.0/24"])
+        assert self._authorised(plan) == {("tcp", 1433, 1433, "10.1.2.3/32"), ("tcp", 1433, 1433, "10.9.9.9/32")}
+        unnamed = self._plan(self.ALL, flows)
+        assert ("tcp", 3389, 3389, "10.1.2.3/32") in self._authorised(unnamed), "not named a scanner: its ports count"

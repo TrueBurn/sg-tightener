@@ -507,3 +507,23 @@ def test_ports_that_would_take_a_group_past_its_rules_are_left_as_they_are():
     (got,) = rem._within_limit("eu-west-1", "sg-db", rs, [x], groups, 3)
     assert _new(got) == [("-1", 0, 65535, "10.1.2.0/24"), ("-1", 0, 65535, "10.1.3.0/24")]
     assert got["note"].endswith("Ports left as they are: narrowing them too would give the group 4 rules, more than 3.")
+
+
+def test_only_the_rules_whose_ports_multiply_them_go_back_to_source_only():
+    x = {**ALL_TRAFFIC, "ports_used": [("6", 1433), ("6", 5432)]}  # 2 sources x 2 ports: 4 rules
+    web = {**ALL_TRAFFIC, "proto": "6", "source": "10.9.0.0/24", "allowed": 256, "status": "used", "suggest": [],
+           "ports_used": [("6", 443)]}  # TCP 0-65535 used on 443 alone: one rule for one
+    groups = {"eu-west-1": {"sg-db": {"in": {("in", "-1", -1, -1, "10.0.0.0/8"): "", ("in", "tcp", 0, 65535, "10.9.0.0/24"): ""}}}}
+    rs = [rem.plan_rule(x), rem.plan_rule(web)]
+    got = rem._within_limit("eu-west-1", "sg-db", rs, [x, web], groups, 4)
+    assert {n["proto"] for n in got[0]["new"]} == {"-1"} and "more than 4" in got[0]["note"]
+    assert got[1] is rs[1] and got[1]["action"] == "ports" and not got[1]["note"], "adds no rule: keeps its port"
+
+
+def test_ports_stay_narrowed_when_source_only_would_need_as_many_rules():
+    """The group already holds the TCP rules port narrowing writes: with ports it is 4 rules, by source only 6."""
+    x = {**ALL_TRAFFIC, "ports_used": [("6", 1433), ("6", 5432)]}
+    held = {("in", "tcp", p, p, c): "" for p in (1433, 5432) for c in ("10.1.2.0/24", "10.1.3.0/24")}
+    groups = {"eu-west-1": {"sg-db": {"in": {("in", "-1", -1, -1, "10.0.0.0/8"): "", **held}}}}
+    rs = [rem.plan_rule(x)]
+    assert rem._within_limit("eu-west-1", "sg-db", rs, [x], groups, 3) == rs

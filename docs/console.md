@@ -195,7 +195,7 @@ region chosen, the flow logs `sg_review.py` read decide what each inbound rule s
 | The flow logs say | New rule |
 |---|---|
 | **Narrow the sources** | the ranges that cover every source seen, with 30% headroom, inside the old range |
-| **Narrow the ports** | a TCP or UDP port range cut to the ports used, and an all-traffic rule cut to the TCP and UDP ports used, one rule per protocol, when nothing else went through it (ICMP or any other protocol keeps it all traffic). Replies to the account's own connections (ports from 32768 up) are left out. A rule narrowed by source gets these ports too, unless that would give its group more rules than its quota setting: then the ports stay and the rule's note says why |
+| **Narrow the ports** | a TCP or UDP port range cut to the ports used, and an all-traffic rule cut to the TCP and UDP ports used, one rule per protocol, when nothing else went through it (ICMP or any other protocol keeps it all traffic). Replies to the account's own connections (ports from 32768 up) are left out, and so is a service that listens there when a lower port was seen. A rule narrowed by source gets these ports too, unless that would give its group more rules than its quota setting: then the rules whose ports add rules keep their ports, and their note says why |
 | **Remove: nothing used it** | none: the rule goes |
 | **Keep**, **Open to everyone: decide**, **Not enough evidence yet** | unchanged: a person decides, or read more days |
 
