@@ -518,6 +518,8 @@ def test_only_the_rules_whose_ports_multiply_them_go_back_to_source_only():
     got = rem._within_limit("eu-west-1", "sg-db", rs, [x, web], groups, 4)
     assert {n["proto"] for n in got[0]["new"]} == {"-1"} and "more than 4" in got[0]["note"]
     assert got[1] is rs[1] and got[1]["action"] == "ports" and not got[1]["note"], "adds no rule: keeps its port"
+    short = rem._within_limit("eu-west-1", "sg-db", rs, [x, web], groups, 2)  # 3 is the least it can come to
+    assert short[1] is rs[1], "giving its port up would not bring the group any nearer: it keeps it"
 
 
 def test_ports_stay_narrowed_when_source_only_would_need_as_many_rules():
@@ -527,3 +529,19 @@ def test_ports_stay_narrowed_when_source_only_would_need_as_many_rules():
     groups = {"eu-west-1": {"sg-db": {"in": {("in", "-1", -1, -1, "10.0.0.0/8"): "", **held}}}}
     rs = [rem.plan_rule(x)]
     assert rem._within_limit("eu-west-1", "sg-db", rs, [x], groups, 3) == rs
+
+
+def test_rules_go_back_to_source_only_one_at_a_time_until_the_group_fits():
+    """The group already holds the rules a's ports write: with ports on both it is 8 rules, by source only on
+    both 8, but with a's ports and b by source only 6, which fits in 7. Only b gives its ports up."""
+    a = {**ALL_TRAFFIC, "ports_used": [("6", 1433), ("6", 5432)]}
+    b = {**ALL_TRAFFIC, "source": "172.16.0.0/12", "allowed": 2**20, "suggest": ["172.16.2.0/24", "172.16.3.0/24"],
+         "ports_used": [("6", 22), ("6", 443)]}
+    held = {("in", "tcp", p, p, c): "" for p in (1433, 5432) for c in ("10.1.2.0/24", "10.1.3.0/24")}
+    groups = {"eu-west-1": {"sg-db": {"in": {("in", "-1", -1, -1, "10.0.0.0/8"): "",
+                                             ("in", "-1", -1, -1, "172.16.0.0/12"): "", **held}}}}
+    rs = [rem.plan_rule(a), rem.plan_rule(b)]
+    got = rem._within_limit("eu-west-1", "sg-db", rs, [a, b], groups, 7)
+    assert got[0] is rs[0] and {n["proto"] for n in got[0]["new"]} == {"6"}, "a keeps its ports"
+    assert {n["proto"] for n in got[1]["new"]} == {"-1"} and "8 rules, more than 7" in got[1]["note"]
+    assert len(rem.after({"region": "eu-west-1", "id": "sg-db", "rules": got}, groups)) == 6

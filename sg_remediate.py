@@ -229,19 +229,26 @@ def plan(doc: dict, days: int, groups: dict, assets: dict, start: float | None =
 def _within_limit(region: str, gid: str, rs: list, reviewed: list, groups: dict, limit: int) -> list:
     """A group's rules with ports narrowed, unless that takes it past ``limit`` rules (the rules per group plans
     are fitted to) and source only would not go as far: each source gets a rule per port range, so ports can
-    multiply the rules sources were fitted to. Then the rules whose ports multiply them are narrowed by source
-    only, ports kept, and say why; a rule whose ports add no rule keeps them."""
-    need = len(after({"region": region, "id": gid, "rules": rs}, groups))
+    multiply the rules sources were fitted to. Then, one at a time, the rule whose ports cost the group the most
+    rules is narrowed by source only, ports kept, and says why, until the group fits or no rule left saves one;
+    a rule whose ports add no rule keeps them."""
+    def count(cur: list) -> int:
+        return len(after({"region": region, "id": gid, "rules": cur}, groups))
+
+    need = count(rs)
     if need <= limit:
         return rs
-    def rules(r: dict) -> int:  # what a rule becomes, as AWS counts it: kept as it is, it is still one
-        return 1 if r["new"] is None else len(r["new"])
-
-    alt = [b if rules(a) > rules(b) else a for a, b in zip(rs, (plan_rule(x, ports=False) for x in reviewed))]
-    if need <= len(after({"region": region, "id": gid, "rules": alt}, groups)):
-        return rs
+    alt = [plan_rule(x, ports=False) for x in reviewed]
+    cur, have = list(rs), need
+    while have > limit:
+        tries = [(count(cur[:i] + [alt[i]] + cur[i + 1:]), i) for i in range(len(cur)) if cur[i] is rs[i]]
+        best = min(tries, default=None)
+        if best is None or best[0] >= have:
+            break
+        have, i = best
+        cur[i] = alt[i]
     why = f"Ports left as they are: narrowing them too would give the group {need} rules, more than {limit}."
-    return [{**b, "note": f"{b['note']} {why}".strip()} if a is not b else b for a, b in zip(rs, alt)]
+    return [{**b, "note": f"{b['note']} {why}".strip()} if a is not b else b for a, b in zip(rs, cur)]
 
 
 def after(g: dict, groups: dict) -> set:

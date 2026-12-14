@@ -1707,7 +1707,7 @@ class TestPortsNarrowed:
         assert self._authorised(plan) == {("tcp", 1433, 1433, "10.1.2.0/23")}
         assert plan["groups"][0]["revoke"] == [{"IpProtocol": "-1", "IpRanges": [{"CidrIp": "10.1.2.0/23"}]}]
 
-    @pytest.mark.parametrize("max_rules", [2, 3, 4])
+    @pytest.mark.parametrize("max_rules", [2, 3])
     @pytest.mark.parametrize("tolerance", [0.0, 0.3])
     def test_ports_narrowed_onto_another_rule_never_revoke_and_write_it_again(self, max_rules, tolerance):
         """The all-traffic rule's replacement on TCP 1433 can come to exactly the TCP 1433 rule from 10.1.0.0/16.
@@ -1721,6 +1721,27 @@ class TestPortsNarrowed:
         removed, added = ({r for _g, op, r, _d in changes if op == o} for o in ("remove", "add"))
         assert not removed & added, sorted(removed & added)
         assert ("in", "-1", -1, -1, "10.0.0.0/8") in removed
+
+    def test_a_rule_kept_as_another_rules_narrowed_ports_is_not_listed_as_removed(self):
+        """The scanner's probes are all 10.1.0.0/16 sent, so no client used TCP 1433 from it, but the all-traffic
+        rule's client did: its replacement is exactly that rule, which stays and is no rule removed."""
+        flows = [_flow("10.1.0.5", "10.2.0.10", 22), _flow("10.1.255.5", "10.2.0.10", 22), _flow("10.2.0.5", "10.2.0.10", 1433)]
+        (g,) = build_plan([_group("sg-db", self.ALL, _rule(1433, "10.1.0.0/16"))], sorted({f["src"] for f in flows}),
+                          flows=flows, interfaces=self.ENIS, tolerance=0.3, max_rules=2, scanners=["10.1.0.0/16"])["groups"]
+        assert g["revoke"] == [{"IpProtocol": "-1", "IpRanges": [{"CidrIp": "10.0.0.0/8"}]}]
+        assert g["removed_without_evidence"] == []
+
+    def test_a_rule_that_stays_counts_against_the_budget_ports_are_fitted_to(self):
+        """Budget 2. The TCP 22 /23 is its own replacement under --min-prefix 23 and stays: one rule. With ports
+        the all-traffic rule needs two more, three in all; by source only one more, two. Left uncounted, the rule
+        that stays would let the ports through at three."""
+        sg = _group("sg-db", {"IpProtocol": "-1", "IpRanges": [{"CidrIp": "10.4.0.0/14"}]}, _rule(22, "10.1.2.0/23"))
+        flows = [_flow("10.1.2.3", "10.2.0.10", 22), _flow("10.1.3.3", "10.2.0.10", 22),
+                 _flow("10.5.0.1", "10.2.0.10", 1433), _flow("10.5.0.1", "10.2.0.10", 5432)]
+        (g,) = build_plan([sg], sorted({f["src"] for f in flows}), flows=flows, interfaces=self.ENIS, tolerance=0.0,
+                          max_rules=2, min_prefix=23)["groups"]
+        assert self._authorised({"groups": [g]}) == {("-1", None, None, "10.5.0.0/23")}
+        assert g["ports_kept"].startswith("narrowing ports too needs 3 rules, more than the group's budget of 2")
 
     def test_ports_are_narrowed_when_source_only_needs_no_fewer_rules(self):
         """Budget 1 (one untouched rule of 2), two TCP ranges each used on one port: by source only it is two

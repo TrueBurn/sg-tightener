@@ -120,7 +120,9 @@ example, an all-traffic rule from `10.0.0.0/8` that only ever carried TCP
 * IPv6 replacements keep their protocol and ports.
 
 The console's **Remediate**, and `sg_db.py asset-plan` (which uses `plan`),
-narrow ports the same way (one shared function, `narrow_ports`).
+narrow ports the same way (one shared function, `narrow_ports`). Over the
+group's rule limit, Remediate gives up ports one rule at a time instead, the
+rule whose ports cost the group most rules first, until the group fits.
 
 The trade-off is the one source narrowing already makes: a client that uses
 a port or protocol only rarely, and not inside the flow-log window, loses

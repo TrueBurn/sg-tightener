@@ -2007,9 +2007,10 @@ def build_plan(
     address added by hand), stays all traffic, narrowed by source only, as
     does a rule with more than MAX_PORT_RANGES ranges of ports seen. Every
     replacement gets the ports seen through the rule it replaces, from any of
-    its sources. When that would take the group past its budget, the whole
-    group is narrowed by source only and ``ports_kept`` says why. IPv6 rules
-    keep their protocol and ports.
+    its sources but an approved scanner. When that would take the group past
+    its budget and narrowing by source only needs fewer rules, the whole group
+    is narrowed by source only and ``ports_kept`` says why. IPv6 rules keep
+    their protocol and ports.
 
     IPv6 rules are planned the same way when they are wider than a /64 and
     unique local or inside ``own_v6`` (the account's VPC IPv6 ranges; see
@@ -2185,6 +2186,9 @@ def build_plan(
                 k: [r for r in rules if (k, ipaddress.ip_network(r["cidr"], strict=False)) not in stays]
                 for k, rules in revokes_per_proto_port.items()}
             revokes_per_proto_port = {k: rules for k, rules in revokes_per_proto_port.items() if rules}
+            # A rule that saw no traffic can still be exactly what another rule's ports narrow to: it is kept
+            removed = [r for r in removed if ((r["protocol"], r["from_port"], r["to_port"]),
+                                              ipaddress.ip_network(r["cidr"], strict=False)) not in stays]
         if removed:
             LOG.warning(
                 "%s: %d eligible rule(s) saw no traffic and will be revoked with "
