@@ -2876,7 +2876,7 @@ section.nodata .card:not(.empty-state) { display: none; }
   const openGroups = new Set();
   let planCache = {read: false, rules: [], groups: {}};
   const fmtN = (n) => n >= 1e15 ? n.toExponential(1) : n >= 1e9 ? `${(n / 1e9).toFixed(n >= 1e10 ? 0 : 1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : Number(n).toLocaleString(LOC);
-  const portTxt = (proto, from, to) => proto === "-1" || proto === "all" ? "all traffic" : `${PN[proto] || proto} ${from === to ? from : from === 0 && to === 65535 ? "all ports" : `${from}-${to}`}`;
+  const portTxt = (proto, from, to) => proto === "-1" || proto === "all" ? "all traffic" : from === -1 ? `all ${PN[proto] || proto}` : `${PN[proto] || proto} ${from === to ? from : from === 0 && to === 65535 ? "all ports" : `${from}-${to}`}`;
   const planFor = (gid) => planCache.rules.filter((r) => r.group === gid);
   const planKey = (gid, r) => `${gid}|${r.from}|${r.to}|${r.source}`;
   const ACT = {tighten: ["Narrow the sources", "var(--accent)"], ports: ["Narrow the ports", "var(--accent)"], remove: ["Remove: nothing used it", "var(--bad)"],

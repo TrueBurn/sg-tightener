@@ -37,9 +37,10 @@ class RemediateError(Exception):
 def port_ranges(rule: dict, used: list) -> list | None:
     """The [protocol, from, to] a rule needs, from the (protocol, port) seen through it: None to leave its protocol
     and ports as they are. The same as plan's (sg_tightener.narrow_ports): a TCP or UDP rule narrowed inside its
-    range, an all-traffic rule to the TCP and UDP ports seen when nothing else was seen through it (ICMP or any
-    other protocol keeps it all traffic), replies (EPHEMERAL, where sg_review folds them) left out, and None for
-    one port already, nothing seen, too many gaps to be worth it, or a list sg_review cut short."""
+    range, an all-traffic rule to the TCP and UDP ports seen plus all ICMP when nothing else was seen through it
+    (ICMP or any other protocol keeps it all traffic), a port from EPHEMERAL up (where sg_review folds them)
+    kept as EPHEMERAL to the top of the rule, and None for one port already, nothing seen, too many gaps to be
+    worth it, or a list sg_review cut short."""
     if len(used) >= sg_review.PORTS_USED_KEPT:
         return None  # sg_review keeps no more than this many: ports past its cut would lose their access
     got = sg_tightener.narrow_ports(rule["proto"], rule["from"], rule["to"], used)
