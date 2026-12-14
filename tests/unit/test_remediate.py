@@ -577,3 +577,11 @@ def test_rules_writing_the_same_ports_go_back_to_source_only_together():
     got = rem._within_limit("eu-west-1", "sg-db", rs, [a, b], groups, 3)
     assert len(rem.after({"region": "eu-west-1", "id": "sg-db", "rules": got}, groups)) == 3
     assert all("more than 3" in r["note"] for r in got)
+    web = {**ALL_TRAFFIC, "proto": "6", "source": "10.9.0.0/24", "allowed": 256, "status": "used", "suggest": [],
+           "ports_used": [("6", 443)]}  # TCP 0-65535 used on 443 alone: one rule for one, it saves nothing
+    groups["eu-west-1"]["sg-db"]["in"] = {**groups["eu-west-1"]["sg-db"]["in"], ("in", "tcp", 0, 65535, "10.9.0.0/24"): ""}
+    del groups["eu-west-1"]["sg-db"]["in"][("in", "tcp", 443, 443, "10.9.0.0/24")]
+    rs.append(rem.plan_rule(web))
+    got = rem._within_limit("eu-west-1", "sg-db", rs, [a, b, web], groups, 3)
+    assert len(rem.after({"region": "eu-west-1", "id": "sg-db", "rules": got}, groups)) == 3
+    assert got[2] is rs[2], "going with the others would save nothing: it keeps its port"
