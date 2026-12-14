@@ -433,6 +433,9 @@ class TestPerGroupPlan:
         for gid in ("sg-app", "sg-other"):
             assert _granted(plan, gid) == {(443, "10.1.0.40/32")}, "the gone interface's source kept, the gateway's not"
         assert plan["gateway_hop_records_ignored"] == 1 and plan["unattributed_destinations"] == ["10.1.0.9"]
+        enis[2]["Groups"] = [{"GroupId": "sg-app"}]  # never so in AWS, but a group on it would decide its records
+        held = build_plan(sgs, ["10.1.0.30"], flows=flows[:1], interfaces=enis)
+        assert _granted(held, "sg-app") == {(443, "10.1.0.30/32")} and held["gateway_hop_records_ignored"] == 0
 
     @pytest.mark.parametrize("kind", [None, "interface", "network_load_balancer", "nat-gateway", "Transit_Gateway"])
     def test_a_record_to_any_other_groupless_interface_is_kept_on_every_admitting_group(self, kind):

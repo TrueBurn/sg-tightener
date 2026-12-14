@@ -1642,7 +1642,9 @@ def describe_groups(ec2, group_ids: Iterable[str]) -> dict[str, dict]:
 
 # DescribeNetworkInterfaces' InterfaceType of a gateway's own interfaces, which carry no security group: a flow record
 # to one is a hop through the gateway that no group's rule decided. NAT is in both spellings: the API returns
-# nat_gateway, the SDKs' service model (botocore's too) says natGateway. Any other type, or none, is not a gateway.
+# nat_gateway, the SDKs' service model (botocore's too) says natGateway. Any other type, or none, is not a gateway:
+# its record is kept per rule, the safe side. That includes a Network Load Balancer without groups, a hop too (its
+# targets log their own copies), left out on purpose: kept wider rather than guessed narrower, until decided.
 GATEWAY_INTERFACE_TYPES = frozenset({"transit_gateway", "nat_gateway", "natGateway", "gateway_load_balancer",
                                      "gateway_load_balancer_endpoint"})
 
@@ -2307,8 +2309,9 @@ def plan_from_approved(approved: dict, region: str, *, coverage_check: bool = Tr
     if plan["unattributed_destinations"]:
         LOG.warning(
             "%d destination(s) in approved.json match no network interface in "
-            "%s, or were logged by one that is not there now (deleted, or "
-            "another account's); sources that "
+            "%s, were logged by one that is not there now (deleted, or "
+            "another account's), or reached one with no security group that "
+            "is not a gateway's; sources that "
             "reached only them are kept on every group whose "
             "rule admits them (per rule). See unattributed_destinations in the plan.",
             len(plan["unattributed_destinations"]), region,
