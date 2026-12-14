@@ -1533,6 +1533,51 @@ def flow_matches_rule(flow: dict, protocol, from_port, to_port) -> bool:
     return True
 
 
+MAX_PORT_RANGES = 8  # more ranges than this after narrowing a rule's ports: too many gaps, its ports are left
+
+
+def narrow_ports(protocol, from_port, to_port, seen: Iterable) -> list[tuple[str, int, int]] | None:
+    """The (protocol, from, to) a rule needs, from the (protocol, destination port) seen through it, or None to
+    leave its protocol and ports as they are. Both planners use it: ``build_plan`` and the console's Remediate.
+
+    TCP and UDP ports are merged into ranges, and the protocol comes back as its IANA number ("6", "17"). Ports
+    from EPHEMERAL up are left out: replies to connections the host opened, which a stateful security group
+    admits whatever its rules say. A TCP or UDP rule keeps its protocol and is narrowed inside its own range.
+    An all-traffic rule ("-1") becomes ranges for each protocol seen, but only when everything seen through it
+    is TCP or UDP with a port: ICMP or any other protocol, or a record with no protocol or port, leaves it all
+    traffic (narrowed by source only). None too for any other protocol, a rule of one port, no port seen
+    below EPHEMERAL, more than MAX_PORT_RANGES ranges, or no saving.
+    """
+    proto = _PROTOCOL_NUMBERS.get(str(protocol).lower(), str(protocol).lower())
+    if proto == "-1":
+        lo, hi = 0, 65535
+    elif proto in ("6", "17") and from_port is not None and to_port is not None and int(to_port) > int(from_port):
+        lo, hi = int(from_port), int(to_port)
+    else:
+        return None
+    ports: dict[str, set] = {}
+    for p, port in seen:
+        p = None if p is None else _PROTOCOL_NUMBERS.get(str(p).lower(), str(p).lower())
+        if proto != "-1" and p is not None and p != proto:
+            continue  # another protocol: not through this rule
+        if p not in ("6", "17") or port is None:
+            return None  # ICMP or another protocol through an all-traffic rule, or nothing recorded to narrow to
+        if lo <= int(port) <= hi and int(port) < EPHEMERAL:
+            ports.setdefault(p, set()).add(int(port))
+    out: list[tuple[str, int, int]] = []
+    for p in sorted(ports, key=int):
+        for port in sorted(ports[p]):
+            if out and out[-1][0] == p and port == out[-1][2] + 1:
+                out[-1] = (p, out[-1][1], port)
+            else:
+                out.append((p, port, port))
+    if not out or len(out) > MAX_PORT_RANGES:
+        return None
+    if proto != "-1" and sum(b - a + 1 for _p, a, b in out) >= hi - lo + 1:
+        return None  # every port of the rule: nothing to take away
+    return out
+
+
 class InterfaceIndex:
     """Which network interface received a packet, from DescribeNetworkInterfaces.
 
@@ -1951,6 +1996,19 @@ def build_plan(
     plan leaves in place (same protocol and ports) is dropped: it adds
     nothing, and authorising a duplicate fails after the revoke has run.
 
+    Ports are narrowed as well as sources (narrow_ports, which the console's
+    Remediate uses too): an IPv4 TCP or UDP rule's replacements get only the
+    ports seen through it, and an all-traffic rule's get the TCP and UDP
+    ports seen, one rule per protocol and range, replies (EPHEMERAL up) left
+    out. An all-traffic rule through which ICMP or any other protocol was
+    seen, or a record with no protocol or port (an approved/v1 file, an
+    address added by hand), stays all traffic, narrowed by source only, as
+    does a rule with more than MAX_PORT_RANGES ranges of ports seen. Every
+    replacement gets the ports seen through the rule it replaces, from any of
+    its sources. When that would take the group past its budget, the whole
+    group is narrowed by source only and ``ports_kept`` says why. IPv6 rules
+    keep their protocol and ports.
+
     IPv6 rules are planned the same way when they are wider than a /64 and
     unique local or inside ``own_v6`` (the account's VPC IPv6 ranges; see
     rule_is_eligible6). Their sources are kept by /64 (V6_SUBNET).
@@ -2020,8 +2078,15 @@ def build_plan(
         evidence = tied + everywhere
         units = []
         counted = []  # flows to this group's own interfaces that are evidence for one of its eligible rules
+        ports_wanted: dict[tuple, list[tuple]] = {}  # key -> the narrower keys its IPv4 replacements get
         for key, rules in revokes_per_proto_port.items():
             matching = [f for f in evidence if flow_matches_rule(f, *key)]
+            nets4 = [ipaddress.ip_network(r["cidr"], strict=False) for r in rules if not r.get("v6")]
+            seen = [(f.get("protocol"), f.get("dstport")) for f in matching
+                    if _private(f["src"]) is not None and any(_private(f["src"]) in n for n in nets4)]
+            narrowed = narrow_ports(*key, seen) if seen else None
+            if narrowed:
+                ports_wanted[key] = [({"6": "tcp", "17": "udp"}[p], a, b) for p, a, b in narrowed]
             for r in rules:
                 net = ipaddress.ip_network(r["cidr"], strict=False)
                 pick = _v6 if net.version == 6 else _private
@@ -2038,63 +2103,73 @@ def build_plan(
         # Share the budget so the group as a whole grants the fewest
         # addresses nobody was seen using: each rule's cover says what every
         # extra slot would save, and _split_budget picks the best split.
-        covers = [(_rule_cover6(net, ips, budget, tolerance) if net.version == 6
-                   else _rule_cover(net, ips, budget, tolerance, min_prefix)) if ips else None
-                  for _key, net, ips in units]
-        live = [c for c in covers if c is not None]
-        shares = iter(_split_budget([c.cost for c in live], [len(c.curve) - 1 for c in live], budget))
+        # Ports: each eligible IPv4 rule's replacements get the TCP and UDP ports seen through it (narrow_ports),
+        # one rule per source block and port range. When that comes to more rules than the budget, the group is
+        # narrowed by source only, as before, and the plan says so.
+        for narrow in (ports_wanted, {}):
+            covers = [(_rule_cover6(net, ips, budget, tolerance) if net.version == 6
+                       else _rule_cover(net, ips, budget, tolerance, min_prefix)) if ips else None
+                      for _key, net, ips in units]
+            live = [c for c in covers if c is not None]
+            shares = iter(_split_budget([c.cost for c in live], [len(c.curve) - 1 for c in live], budget))
 
-        authorised_by_key: dict[tuple, list[ipaddress.IPv4Network]] = {}
-        authorised6_by_key: dict[tuple, list[ipaddress.IPv6Network]] = {}
-        removed: list[dict] = []
-        stays: set[tuple] = set()  # (key, rule) left as it is: with a floor, a rule whose replacement is itself
-        for (key, net, ips), cover in zip(units, covers):
-            if cover is None:
-                removed.append({
-                    "cidr": str(net),
-                    "protocol": key[0],
-                    "from_port": key[1],
-                    "to_port": key[2],
-                })
-                continue
-            blocks = cover.blocks(next(shares))
-            if min_prefix < 32 and list(ipaddress.collapse_addresses(blocks)) == [net]:
-                stays.add((key, net))  # decided per rule, before the blocks of neighbouring rules merge
-                continue
-            if net.version == 6:
-                authorised6_by_key.setdefault(key, []).extend(
-                    n for n in blocks if not any(n.subnet_of(k) for k in kept6.get(key, [])))
-                continue
-            authorised_by_key.setdefault(key, []).extend(
-                n for n in blocks
-                if not any(n.subnet_of(k) for k in kept.get(key, []))
-            )
-
-        authorise_perms: list[dict] = []
-        for key in dict.fromkeys(list(authorised_by_key) + list(authorised6_by_key)):
-            proto, from_p, to_p = key
-            nets, nets6 = authorised_by_key.get(key, []), authorised6_by_key.get(key, [])
-            if not nets and not nets6:
-                continue
-            merged = sorted(
-                ipaddress.collapse_addresses(nets),
-                key=lambda n: (int(n.network_address), n.prefixlen),
-            )
-            merged6 = sorted(ipaddress.collapse_addresses(nets6), key=lambda n: (int(n.network_address), n.prefixlen))
-            if min_prefix < 32:
-                # Another rule's blocks can come to exactly a rule being revoked: that rule stays too. And nothing
-                # is written inside a rule that stays, as nothing is inside a rule plan leaves alone.
-                stays |= {(key, n) for n in {ipaddress.ip_network(r["cidr"], strict=False)
-                                             for r in revokes_per_proto_port[key]} & {*merged, *merged6}}
-                here = [n for k, n in stays if k == key]
-                merged = [n for n in merged if not any(n.subnet_of(k) for k in here if k.version == 4)]
-                merged6 = [n for n in merged6 if not any(n.subnet_of(k) for k in here if k.version == 6)]
-                if not merged and not merged6:
+            authorised_by_key: dict[tuple, list[ipaddress.IPv4Network]] = {}
+            authorised6_by_key: dict[tuple, list[ipaddress.IPv6Network]] = {}
+            removed: list[dict] = []
+            stays: set[tuple] = set()  # (key, rule) left as it is: with a floor, a rule whose replacement is itself
+            for (key, net, ips), cover in zip(units, covers):
+                if cover is None:
+                    removed.append({
+                        "cidr": str(net),
+                        "protocol": key[0],
+                        "from_port": key[1],
+                        "to_port": key[2],
+                    })
                     continue
-            authorise_perms.append(_permission(proto, from_p, to_p, [
-                {"CidrIp": str(c), "Description": "sg-tightener evidence-based"}
-                for c in merged
-            ], [{"CidrIpv6": str(c), "Description": "sg-tightener evidence-based"} for c in merged6]))
+                blocks = cover.blocks(next(shares))
+                if min_prefix < 32 and key not in narrow and list(ipaddress.collapse_addresses(blocks)) == [net]:
+                    stays.add((key, net))  # decided per rule, before the blocks of neighbouring rules merge
+                    continue
+                if net.version == 6:
+                    authorised6_by_key.setdefault(key, []).extend(
+                        n for n in blocks if not any(n.subnet_of(k) for k in kept6.get(key, [])))
+                    continue
+                for nk in narrow.get(key, [key]):  # the ports seen (narrow_ports), or the rule's own
+                    authorised_by_key.setdefault(nk, []).extend(
+                        n for n in blocks if not any(n.subnet_of(k) for k in kept.get(nk, [])))
+
+            authorise_perms: list[dict] = []
+            for key in dict.fromkeys(list(authorised_by_key) + list(authorised6_by_key)):
+                proto, from_p, to_p = key
+                nets, nets6 = authorised_by_key.get(key, []), authorised6_by_key.get(key, [])
+                if not nets and not nets6:
+                    continue
+                merged = sorted(
+                    ipaddress.collapse_addresses(nets),
+                    key=lambda n: (int(n.network_address), n.prefixlen),
+                )
+                merged6 = sorted(ipaddress.collapse_addresses(nets6), key=lambda n: (int(n.network_address), n.prefixlen))
+                if min_prefix < 32:
+                    # Another rule's blocks can come to exactly a rule being revoked: that rule stays too. And nothing
+                    # is written inside a rule that stays, as nothing is inside a rule plan leaves alone.
+                    stays |= {(key, n) for n in {ipaddress.ip_network(r["cidr"], strict=False)
+                                                 for r in revokes_per_proto_port.get(key, [])} & {*merged, *merged6}}
+                    here = [n for k, n in stays if k == key]
+                    merged = [n for n in merged if not any(n.subnet_of(k) for k in here if k.version == 4)]
+                    merged6 = [n for n in merged6 if not any(n.subnet_of(k) for k in here if k.version == 6)]
+                    if not merged and not merged6:
+                        continue
+                authorise_perms.append(_permission(proto, from_p, to_p, [
+                    {"CidrIp": str(c), "Description": "sg-tightener evidence-based"}
+                    for c in merged
+                ], [{"CidrIpv6": str(c), "Description": "sg-tightener evidence-based"} for c in merged6]))
+
+            used = sum(len(p.get("IpRanges") or []) + len(p.get("Ipv6Ranges") or []) for p in authorise_perms)
+            if not narrow or used + len(stays) <= budget:
+                break
+            needed = used + len(stays)
+        ports_kept = (f"narrowing ports too needs {needed} rules, more than the group's budget of {budget}: "
+                      "narrowed by source only") if ports_wanted and not narrow else None
 
         if stays:
             LOG.info("%s: %d rule(s) left as they are: with --min-prefix %d each one's replacement is the rule itself",
@@ -2150,6 +2225,7 @@ def build_plan(
             "authorise": authorise_perms,
             "removed_without_evidence": removed,
             "port_merge_flagged": port_merge_flagged,
+            **({"ports_kept": ports_kept} if ports_kept else {}),  # absent when ports were narrowed or nothing to narrow
             "budget": budget,
             "current_rule_count": existing_total,
         })

@@ -76,13 +76,44 @@ each group:
    least one slot, and the rest go wherever they save the most: the split that
    grants the fewest never-observed addresses across the whole group (exact,
    not a rule of thumb).
-5. Writes a `revoke` list (the eligible rules, per protocol and port range), an
-   `authorise` list (the replacement CIDRs on the same protocols and ports),
+5. Narrows the ports of each IPv4 replacement to the ports seen through the
+   rule it replaces (see [Ports](#ports) below).
+6. Writes a `revoke` list (the eligible rules, per protocol and port range), an
+   `authorise` list (the replacement CIDRs on the ports seen),
    and `removed_without_evidence`: eligible rules with no observed traffic at
    all, which are revoked with no replacement. Check these carefully.
 
 It also records a SHA-256 hash of every group's current rules
 (`snapshot_hash`). Nothing is written to AWS.
+
+#### Ports
+
+A TCP or UDP rule's replacements get only the ports seen through it, merged
+into ranges, inside the rule's own range. An all-traffic rule (protocol `-1`)
+becomes one rule per protocol and range for the TCP and UDP ports seen. For
+example, an all-traffic rule from `10.0.0.0/8` that only ever carried TCP
+1433 and 1434 from `10.1.2.0/24` is replaced by TCP 1433-1434 from
+`10.1.2.0/24`, where before it became all traffic from `10.1.2.0/24`.
+
+* Replies (ports from 32768 up) are left out: a stateful security group admits
+  them whatever its rules say.
+* An all-traffic rule stays all traffic, narrowed by source only, when ICMP or
+  any other protocol was seen through it, or when a record has no protocol or
+  port (an `approved/v1` file, or an address added to `ips` by hand).
+* A rule keeps its ports when the ports seen need more than 8 ranges, or
+  would cover the whole rule.
+* Every replacement of a rule gets every port seen through that rule, from any
+  of its sources. When that comes to more rules than the group's budget, the
+  whole group is narrowed by source only and the plan says why under
+  `ports_kept`.
+* IPv6 replacements keep their protocol and ports.
+
+The console's **Remediate** narrows ports the same way (one shared function,
+`narrow_ports`).
+
+The trade-off is the one source narrowing already makes: a client that uses
+a port or protocol only rarely, and not inside the flow-log window, loses
+access to it.
 
 ### 3. `apply`: make the change, carefully
 

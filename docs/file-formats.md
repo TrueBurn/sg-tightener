@@ -113,6 +113,7 @@ Written by `plan` and `sg_compact plan`, read by `apply`.
 | `restore` | What `revert` puts back: the revoked rules with their original descriptions |
 | `removed_without_evidence` | Eligible rules with no observed traffic: revoked, nothing authorised in their place |
 | `port_merge_flagged` | Several eligible port ranges on the same protocol could be merged |
+| `ports_kept` | Only when narrowing ports as well as sources would have taken the group past its `budget`: why its replacements keep their rules' protocols and ports |
 | `attribution` | `per-group` (built from `flows`) or `per-rule` (an `approved.json` without them) |
 | `unattributed_destinations` | Per-group plans only: destinations that matched no network interface, or whose logging interface is not in the region now (deleted, or another account's); their sources were kept per rule |
 | `logged_by_missing_interface` | Per-group plans only: the `unattributed_destinations` that an interface in the region holds now, while their flows were logged by one that is not there (deleted, or another account's). The traffic may have gone to an earlier holder of the address. An asset plan (`sg_db.py asset-plan`) has the same key, for the asset's own addresses |

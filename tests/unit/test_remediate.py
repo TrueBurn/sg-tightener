@@ -456,3 +456,54 @@ def test_a_merge_never_adds_a_port_open_to_the_internet():
         assert not rem._fits(own | {("in", "6", 443, 443, src)}, own | {("in", "6", 443, 443, src), ("in", "6", 8443, 8443, src)}), src
     assert rem._fits(own | {("in", "6", 443, 443, "52.0.0.0/17")},
                      own | {("in", "6", 443, 443, "52.0.0.0/17"), ("in", "6", 8443, 8443, "52.0.0.0/17")})
+
+
+# An all-traffic rule from 10.0.0.0/8, narrowed by source to two /24s.
+ALL_TRAFFIC = {"region": "eu-west-1", "group": "sg-db", "proto": "-1", "from": 0, "to": 65535, "source": "10.0.0.0/8",
+               "allowed": 2**24, "status": "tighten", "suggest": ["10.1.2.0/24", "10.1.3.0/24"], "suggest_size": 512}
+
+
+def _new(row: dict) -> list:
+    return sorted((n["proto"], n["from"], n["to"], n["source"]) for n in row["new"])
+
+
+def test_an_all_traffic_rule_used_only_on_tcp_is_narrowed_to_those_ports():
+    r = rem.plan_rule({**ALL_TRAFFIC, "ports_used": [("6", 1433), ("6", 5432)]})
+    assert r["action"] == "tighten"
+    assert _new(r) == [("6", 1433, 1433, "10.1.2.0/24"), ("6", 1433, 1433, "10.1.3.0/24"),
+                       ("6", 5432, 5432, "10.1.2.0/24"), ("6", 5432, 5432, "10.1.3.0/24")]
+    assert (r["port_count"], r["new_ports"]) == (65536, 2), "all traffic counts as every port, not as one"
+    used = rem.plan_rule({**ALL_TRAFFIC, "status": "used", "suggest": [], "ports_used": [("6", 1433), ("6", 1434)]})
+    assert used["action"] == "ports" and _new(used) == [("6", 1433, 1434, "10.0.0.0/8")], "sources in use: ports alone"
+
+
+def test_an_all_traffic_rule_used_on_tcp_and_udp_gets_a_rule_per_protocol():
+    r = rem.plan_rule({**ALL_TRAFFIC, "suggest": ["10.1.2.0/24"], "ports_used": [("17", 53), ("6", 53)]})
+    assert _new(r) == [("17", 53, 53, "10.1.2.0/24"), ("6", 53, 53, "10.1.2.0/24")]
+
+
+def test_an_all_traffic_rule_that_carried_icmp_stays_all_traffic_narrowed_by_source():
+    r = rem.plan_rule({**ALL_TRAFFIC, "ports_used": [("1", 0), ("6", 1433)]})
+    assert r["action"] == "tighten" and _new(r) == [("-1", 0, 65535, "10.1.2.0/24"), ("-1", 0, 65535, "10.1.3.0/24")]
+    other = rem.plan_rule({**ALL_TRAFFIC, "ports_used": [("6", 1433), ("47", 0)]})  # GRE
+    assert {n["proto"] for n in other["new"]} == {"-1"}, "any protocol but TCP and UDP keeps it all traffic"
+    assert rem.plan_rule({**ALL_TRAFFIC, "status": "used", "suggest": [], "ports_used": [("1", 0)]})["action"] == "keep"
+
+
+def test_replies_through_an_all_traffic_rule_are_not_made_ports():
+    """Replies to the host's own connections land on ports from EPHEMERAL up, where sg_review folds them: a
+    stateful group admits them whatever its rules say, so they never become a port of the new rules."""
+    r = rem.plan_rule({**ALL_TRAFFIC, "ports_used": [("6", 1433), ("6", sg_review.EPHEMERAL)]})
+    assert {(p, a, b) for p, a, b, _s in _new(r)} == {("6", 1433, 1433)}
+    only = rem.plan_rule({**ALL_TRAFFIC, "ports_used": [("6", sg_review.EPHEMERAL), ("17", sg_review.EPHEMERAL)]})
+    assert {n["proto"] for n in only["new"]} == {"-1"}, "replies alone: no port to narrow to, all traffic by source"
+
+
+def test_ports_that_would_take_a_group_past_its_rules_are_left_as_they_are():
+    x = {**ALL_TRAFFIC, "ports_used": [("6", 1433), ("6", 5432)]}
+    groups = {"eu-west-1": {"sg-db": {"in": {("in", "-1", -1, -1, "10.0.0.0/8"): ""}}}}
+    rs = [rem.plan_rule(x)]
+    assert rem._within_limit("eu-west-1", "sg-db", rs, [x], groups, 4) == rs, "four rules fit in four"
+    (got,) = rem._within_limit("eu-west-1", "sg-db", rs, [x], groups, 3)
+    assert _new(got) == [("-1", 0, 65535, "10.1.2.0/24"), ("-1", 0, 65535, "10.1.3.0/24")]
+    assert got["note"].endswith("Ports left as they are: narrowing them too would give the group 4 rules, more than 3.")
