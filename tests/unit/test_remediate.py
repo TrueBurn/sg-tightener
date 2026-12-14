@@ -484,6 +484,13 @@ def test_an_all_traffic_rule_used_on_tcp_and_udp_gets_a_rule_per_protocol():
     assert _new(r) == [("1", -1, -1, "10.1.2.0/24"), ("17", 53, 53, "10.1.2.0/24"), ("6", 53, 53, "10.1.2.0/24")]
 
 
+
+def test_an_ipv6_all_traffic_rule_keeps_icmpv6_not_icmp():
+    """IPv6 path MTU discovery is ICMPv6: an IPv4 ICMP rule from an IPv6 range would match nothing."""
+    v6 = {**ALL_TRAFFIC, "source": "fd00::/8", "suggest": ["fd00:1::/64"], "ports_used": [("6", 443)]}
+    assert _new(rem.plan_rule(v6)) == [("58", -1, -1, "fd00:1::/64"), ("6", 443, 443, "fd00:1::/64")]
+    assert rem._tup("in", "58", -1, -1, "fd00:1::/64") == ("in", "icmpv6", -1, -1, "fd00:1::/64")
+
 def test_an_all_traffic_rule_that_carried_icmp_stays_all_traffic_narrowed_by_source():
     r = rem.plan_rule({**ALL_TRAFFIC, "ports_used": [("1", 0), ("6", 1433)]})
     assert r["action"] == "tighten" and _new(r) == [("-1", 0, 65535, "10.1.2.0/24"), ("-1", 0, 65535, "10.1.3.0/24")]

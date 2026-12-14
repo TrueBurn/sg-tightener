@@ -44,7 +44,8 @@ def port_ranges(rule: dict, used: list) -> list | None:
     if len(used) >= sg_review.PORTS_USED_KEPT:
         return None  # sg_review keeps no more than this many: ports past its cut would lose their access
     got = sg_tightener.narrow_ports(rule["proto"], rule["from"], rule["to"], used)
-    return [list(x) for x in got] if got else None
+    v6 = ":" in str(rule.get("source", ""))  # IPv6 sources need ICMPv6 (path MTU discovery), not ICMP
+    return [["58" if v6 and p == "1" else p, a, b] for p, a, b in got] if got else None
 
 
 def _cidr_size(cidr: str) -> int:
