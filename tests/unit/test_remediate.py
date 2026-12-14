@@ -545,3 +545,35 @@ def test_rules_go_back_to_source_only_one_at_a_time_until_the_group_fits():
     assert got[0] is rs[0] and {n["proto"] for n in got[0]["new"]} == {"6"}, "a keeps its ports"
     assert {n["proto"] for n in got[1]["new"]} == {"-1"} and "8 rules, more than 7" in got[1]["note"]
     assert len(rem.after({"region": "eu-west-1", "id": "sg-db", "rules": got}, groups)) == 6
+
+
+def test_the_rule_whose_ports_cost_most_goes_first_and_as_many_go_as_it_takes():
+    """a's two ports from two sources are 4 rules (2 by source only), b's three are 6 (2): 10 in all. At 6, b
+    alone goes, not a first; at 4 both go, one at a time."""
+    a = {**ALL_TRAFFIC, "ports_used": [("6", 1433), ("6", 5432)]}
+    b = {**ALL_TRAFFIC, "source": "172.16.0.0/12", "allowed": 2**20, "suggest": ["172.16.2.0/24", "172.16.3.0/24"],
+         "ports_used": [("6", 22), ("6", 443), ("6", 8443)]}
+    groups = {"eu-west-1": {"sg-db": {"in": {("in", "-1", -1, -1, "10.0.0.0/8"): "", ("in", "-1", -1, -1, "172.16.0.0/12"): ""}}}}
+    rs = [rem.plan_rule(a), rem.plan_rule(b)]
+    six = rem._within_limit("eu-west-1", "sg-db", rs, [a, b], groups, 6)
+    assert six[0] is rs[0] and {n["proto"] for n in six[1]["new"]} == {"-1"}
+    four = rem._within_limit("eu-west-1", "sg-db", rs, [a, b], groups, 4)
+    assert [{n["proto"] for n in r["new"]} for r in four] == [{"-1"}, {"-1"}]
+    c = {**a, "source": "192.168.0.0/16", "allowed": 2**16, "suggest": ["192.168.2.0/24", "192.168.3.0/24"]}
+    groups["eu-west-1"]["sg-db"]["in"][("in", "-1", -1, -1, "192.168.0.0/16")] = ""
+    rs.append(rem.plan_rule(c))  # 14 rules; at 8, b then a go, and c, which need not, keeps its ports
+    eight = rem._within_limit("eu-west-1", "sg-db", rs, [a, b, c], groups, 8)
+    assert [{n["proto"] for n in r["new"]} for r in eight] == [{"-1"}, {"-1"}, {"6"}]
+
+
+def test_rules_writing_the_same_ports_go_back_to_source_only_together():
+    """a and b both narrow to TCP 1433 and 5432 from 10.1.2.0/24: either alone by source only adds a rule, as
+    the other still writes the ports; both together fit."""
+    one = {**ALL_TRAFFIC, "suggest": ["10.1.2.0/24"], "suggest_size": 256, "ports_used": [("6", 1433), ("6", 5432)]}
+    a, b = {**one, "source": "10.0.0.0/8"}, {**one, "source": "10.1.0.0/16", "allowed": 2**16}
+    groups = {"eu-west-1": {"sg-db": {"in": {("in", "tcp", 22, 22, "10.9.0.0/24"): "", ("in", "tcp", 443, 443, "10.9.0.0/24"): "",
+                                             ("in", "-1", -1, -1, "10.0.0.0/8"): "", ("in", "-1", -1, -1, "10.1.0.0/16"): ""}}}}
+    rs = [rem.plan_rule(a), rem.plan_rule(b)]
+    got = rem._within_limit("eu-west-1", "sg-db", rs, [a, b], groups, 3)
+    assert len(rem.after({"region": "eu-west-1", "id": "sg-db", "rules": got}, groups)) == 3
+    assert all("more than 3" in r["note"] for r in got)

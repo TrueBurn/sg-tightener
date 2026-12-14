@@ -230,8 +230,8 @@ def _within_limit(region: str, gid: str, rs: list, reviewed: list, groups: dict,
     """A group's rules with ports narrowed, unless that takes it past ``limit`` rules (the rules per group plans
     are fitted to) and source only would not go as far: each source gets a rule per port range, so ports can
     multiply the rules sources were fitted to. Then, one at a time, the rule whose ports cost the group the most
-    rules is narrowed by source only, ports kept, and says why, until the group fits or no rule left saves one;
-    a rule whose ports add no rule keeps them."""
+    rules is narrowed by source only, ports kept, and says why, until the group fits or no rule left saves one
+    alone; then the rest go together if that saves rules. A rule whose ports cost the group nothing keeps them."""
     def count(cur: list) -> int:
         return len(after({"region": region, "id": gid, "rules": cur}, groups))
 
@@ -247,6 +247,9 @@ def _within_limit(region: str, gid: str, rs: list, reviewed: list, groups: dict,
             break
         have, i = best
         cur[i] = alt[i]
+    rest = [alt[i] if cur[i] is rs[i] else cur[i] for i in range(len(cur))]
+    if have > limit and count(rest) < have:  # rules that write the same ports only save one together
+        cur = rest
     why = f"Ports left as they are: narrowing them too would give the group {need} rules, more than {limit}."
     return [{**b, "note": f"{b['note']} {why}".strip()} if a is not b else b for a, b in zip(rs, cur)]
 
